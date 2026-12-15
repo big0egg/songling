@@ -1,0 +1,44 @@
+{
+  "name": "PiPER A1",
+  "units": "m",
+  "squaresX": 7,
+  "squaresY": 5,
+  "squareLength": 0.03,
+  "markerLength": 0.021,
+  "dictionary": "DICT_4X4_50",
+  "markerBorderBits": 1,
+  "legacyPattern": false,
+  "ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16
+  ],
+  "checkerboardCorners": 24,
+  "board_outer_dimensions_m": [
+    0.23,
+    0.17
+  ],
+  "pattern_dimensions_m": [
+    0.21,
+    0.15
+  ],
+  "margin_m": 0.01,
+  "origin": "Top left of the checkerboard as seen from the front, ignoring the white outer border. X right, Y down. Use OpenCV board coordinates.",
+  "verified_generator": "OpenCV 4.11.0",
+  "nominal_geometry_only": true,
+  "measure_before_use": true
+}

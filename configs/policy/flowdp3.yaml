@@ -1,0 +1,9 @@
+# S4 is fixed. These radii are for synthetic data only.
+ablation: D
+radius1: 0.04
+radius2: 0.10
+n_obs_steps: 2
+horizon: 16
+n_action_steps: 8
+device: cpu
+push_to_hub: false

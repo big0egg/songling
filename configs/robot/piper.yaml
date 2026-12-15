@@ -1,0 +1,4 @@
+# Offline only. There is no automatic fallback from hardware to simulation.
+mode: mock
+sdk_interface: V3
+max_skew_ms: 10

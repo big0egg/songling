@@ -1,0 +1,83 @@
+"""LeRobot interface for the PiPER observation encoder and its two training views."""
+
+from dataclasses import dataclass, field
+from math import isfinite
+
+from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, CLOUD, DISTANCE, POINTS, STATE, STATE_NAMES
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
+
+
+@PreTrainedConfig.register_subclass("flowdp3")
+@dataclass
+class FlowDP3Config(PreTrainedConfig):
+    action_key: str = ACTION_JOINT
+    ablation: str = "D"
+    n_obs_steps: int = 2
+    horizon: int = 16
+    n_action_steps: int = 8
+    radius1: float = 0.04
+    radius2: float = 0.10
+    device: str | None = "cpu"
+    push_to_hub: bool = False
+    normalization_mapping: dict[str, NormalizationMode] = field(
+        default_factory=lambda: {
+            "STATE": NormalizationMode.MEAN_STD,
+            "ENV": NormalizationMode.IDENTITY,
+            "ACTION": NormalizationMode.MEAN_STD,
+        }
+    )
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.ablation not in ("A", "B", "C", "D") or self.action_key not in ACTION_NAMES:
+            raise ValueError("expected ablation A/B/C/D and action_joint or action_ee")
+        if (self.n_obs_steps, self.horizon, self.n_action_steps) != (2, 16, 8):
+            raise ValueError("FlowDP3 v0.1 uses 2 observation steps, horizon 16 and 8 action steps")
+        if not all(isfinite(r) and r > 0 for r in (self.radius1, self.radius2)):
+            raise ValueError("point grouping radii must be positive and finite")
+        inputs, outputs = self.expected_features()
+        self.input_features = self.input_features or inputs
+        self.output_features = self.output_features or outputs
+        self.validate_features()
+
+    @property
+    def cloud_key(self) -> str:
+        return CLOUD if self.ablation in ("A", "C") else DISTANCE
+
+    @property
+    def action_dim(self) -> int:
+        return len(ACTION_NAMES[self.action_key])
+
+    def expected_features(self) -> tuple[dict[str, PolicyFeature], dict[str, PolicyFeature]]:
+        return (
+            {
+                STATE: PolicyFeature(FeatureType.STATE, (len(STATE_NAMES),)),
+                self.cloud_key: PolicyFeature(FeatureType.ENV, (POINTS, 3 if self.cloud_key == CLOUD else 4)),
+            },
+            {"action": PolicyFeature(FeatureType.ACTION, (self.action_dim,))},
+        )
+
+    def validate_features(self) -> None:
+        if (self.input_features, self.output_features) != self.expected_features():
+            raise ValueError("FlowDP3 requires S4 [23], the selected point cloud and a single action view")
+        if self.normalization_mapping.get("ENV") != NormalizationMode.IDENTITY:
+            raise ValueError("geometry must stay in metres")
+
+    @property
+    def observation_delta_indices(self) -> list[int]:
+        return list(range(1 - self.n_obs_steps, 1))
+
+    @property
+    def action_delta_indices(self) -> list[int]:
+        start = 1 - self.n_obs_steps
+        return list(range(start, start + self.horizon))
+
+    @property
+    def reward_delta_indices(self) -> None:
+        return None
+
+    def get_optimizer_preset(self):
+        raise NotImplementedError("FlowDP3 v0.1 provides an observation encoder only. Training is disabled.")
+
+    def get_scheduler_preset(self) -> None:
+        return None

@@ -1,0 +1,6 @@
+task: "Synthetic block placement (mock only)"
+fps: 10
+robot: ../robot/piper.yaml
+camera: ../camera/d435i.yaml
+pointcloud: ../pointcloud/ee_distance.yaml
+policy: ../policy/flowdp3.yaml

@@ -1,0 +1,14 @@
+# Synthetic rectified pinhole camera. Never use as real calibration.
+width: 640
+height: 480
+fps: 30
+depth_scale: 0.001
+intrinsics:
+  - [600, 0, 319.5]
+  - [0, 600, 239.5]
+  - [0, 0, 1]
+base_from_depth:
+  - [1, 0, 0, 0.35]
+  - [0, -1, 0, 0]
+  - [0, 0, -1, 0.75]
+  - [0, 0, 0, 1]
