@@ -1,0 +1,15 @@
+# Candidate for Ubuntu 24.04 x86_64 with a compatible Radeon driver.
+# AMD ROCm 7.1.1 cp312 builds. Verify the host against AMD's support matrix first.
+name: lerobot-rocm
+variables:
+  PYTHONNOUSERSITE: "1"
+channels:
+  - https://repo.anaconda.com/pkgs/main
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip>=24
+  - pip:
+      - https://repo.radeon.com/rocm/manylinux/rocm-rel-7.1.1/torch-2.9.1%2Brocm7.1.1.lw.git351ff442-cp312-cp312-linux_x86_64.whl
+      - https://repo.radeon.com/rocm/manylinux/rocm-rel-7.1.1/torchvision-0.24.0%2Brocm7.1.1.gitb919bd0c-cp312-cp312-linux_x86_64.whl
+      - https://repo.radeon.com/rocm/manylinux/rocm-rel-7.1.1/triton-3.5.1%2Brocm7.1.1.gita272dfa8-cp312-cp312-linux_x86_64.whl

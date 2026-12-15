@@ -1,65 +1,73 @@
-# Songling · PiPER × LeRobot × FlowDP3
+# Songling · PiPER × LeRobot × FlowDP3 环境配置
 
-用一台松灵 PiPER 示教，另一台 PiPER 执行。固定斜上方的 RealSense D435i 提供深度和 RGB。首个目标是训练单臂策略，把桌上的方块抓进盒子。
+本文只介绍 Conda 环境、依赖安装与环境检查。模拟录制、数据回读、动作视图和项目测试见 [introduce.md](introduce.md)。现有笔记本已完成安装，可直接跳到[激活与环境验收](#check)。
 
-**V0.1 只支持离线验证。** 从模拟 RGB-D 和从臂反馈生成逐帧点云，写入 LeRobot Dataset v3，再用同一份数据检查两种动作视图和 FlowDP3 编码器。无需连接机械臂或相机。
+## 1. 选择环境
 
-> 请使用下面的离线入口。根目录的 `demo_real_robot.py` 是旧实验脚本，默认 `INIT_JOINTS=True`，可能触发真机动作。它和旧数据检查脚本都不参与 V0.1 流程。
+| 项目 | NVIDIA 笔记本 | AMD 训练机 |
+|---|---|---|
+| 状态 | 本机已验证 | Conda 依赖解析通过，待实机验证 |
+| 系统 | Ubuntu 24.04.4，x86_64 | 此安装方案面向 Ubuntu 24.04，x86_64 |
+| GPU | RTX 4060 Laptop，8188 MiB，驱动 580.159.03 | RX 7700 系列 12 GB，实际型号、驱动待核对 |
+| Conda 环境 | [lerobot-cuda](environments/lerobot-cuda.yml) | [lerobot-rocm](environments/lerobot-rocm.yml) |
+| Python | 3.12.16 | 3.12 |
+| PyTorch / torchvision | 2.9.1 + cu128 / 0.24.1 | 2.9.1 + ROCm 7.1.1 / 0.24.0 |
 
-## 运行
+两台电脑使用同一份本地 LeRobot 0.7.2 源码和[通用依赖](environments/requirements-v01.txt)。Conda 管理 Python，环境内的 `python -m pip` 安装依赖，无需 uv。两个 YAML 都设置了 `PYTHONNOUSERSITE=1`，防止用户目录中的其他 Python 包混入。V0.1 不需要 PiPER 或 RealSense SDK。
 
-新环境按[环境说明](environments/README.md)安装。使用本地已有的 CPU 环境时，在仓库根目录执行
+## 2. 首次安装
+
+在仓库根目录打开终端。首次安装需要网络，只执行对应机器的小节。先运行 `conda env list` 检查环境是否已经存在。
+
+### 2.1 NVIDIA 笔记本
+
+先用 `nvidia-smi` 确认驱动能识别显卡。YAML 使用 Anaconda 官方源和 [PyTorch CUDA 12.8 构建](https://pytorch.org/get-started/previous-versions/)。再按[本机约束](environments/constraints-cuda.txt)安装项目依赖。该文件仅用于 CUDA 环境。
 
 ```bash
-source .venv/bin/activate
-HF_HUB_OFFLINE=1 python -m lerobot.scripts.piper_smoke_test
+conda env create -f environments/lerobot-cuda.yml
+conda activate lerobot-cuda
+python -m pip install -c environments/constraints-cuda.txt -r environments/requirements-v01.txt -e './lerobot-main[dataset,hardware]'
 ```
 
-默认创建 16 帧临时数据，结束后自动清理。看到三行 `PASS` 表示原始数据回读、J7 视图和 E10 视图均通过。输出中的 `(2, 256)` 是两条样本的编码特征。要保留数据、运行测试或检查 CPU 后端，可分别执行
+### 2.2 AMD 训练机
+
+**此配置尚未在训练机上实测。** 先运行 `cat /etc/os-release`、`uname -r`、`rocminfo` 和 `rocm-smi`，核对显卡完整型号、系统、驱动和 GPU 可见性。参照 [AMD Radeon 支持矩阵](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.1.1/docs/compatibility/compatibilityrad/native_linux/native_linux_compatibility.html)。
+
+YAML 使用 [AMD 为 Ubuntu 24.04 提供的 Python 3.12 包](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.1.1/docs/install/installrad/native_linux/install-pytorch.html)，仅适用于匹配的 Linux x86_64 环境。若机器仍是 Ubuntu 22.04，先参考[实施手册第 2 节](PIPER_FLOWDP3_PLAN.md#env)核对兼容方案。不要直接安装该页面 Ubuntu 22.04 示例中的 cp310 包。Conda 不会替换宿主机 GPU 驱动。
+
+确认主机条件匹配后运行以下命令。安装项目时锁住已安装的 ROCm 包，以免 pip 解析依赖时切换后端。
 
 ```bash
-HF_HUB_OFFLINE=1 python -m lerobot.scripts.piper_smoke_test --output data/mock_v01
-HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 python -m pytest -q tests
-python scripts/check_backend.py --backend cpu
+conda env create -f environments/lerobot-rocm.yml
+conda activate lerobot-rocm
+python -m pip list --format=freeze | grep -E '^(torch|torchvision|triton)==' > "$CONDA_PREFIX/backend-constraints.txt"
+python -m pip install -c "$CONDA_PREFIX/backend-constraints.txt" -r environments/requirements-v01.txt -e './lerobot-main[dataset,hardware]'
 ```
 
-`--output` 必须是新目录。查看 `meta/info.json` 获取各列的名称和形状，查看 `meta/piper.json` 获取模拟相机参数、坐标约定和数据来源。默认[任务配置](configs/task/pick_place.yaml)使用 10 Hz 合成时间戳，尚未测量真机吞吐率。
+<a id="check"></a>
 
-## 每帧数据
+## 3. 激活与环境验收
 
-| 字段 | 写入形状 | 定义 |
-|---|---|---|
-| `observation.state` | `[23]` | 固定 S4，全部为从臂反馈 |
-| `action_joint` | `[7]` | 六个关节目标角及目标夹爪开度 |
-| `action_ee` | `[10]` | 同一目标的 TCP 坐标、Rot6D 及相同的目标开度 |
-| `observation.point_cloud` | `[512,3]` | 从臂基座坐标系中的 XYZ，单位 m |
-| `observation.pointcloud_distance` | `[512,4]` | 逐点计算 XYZ 减去本帧实测 TCP 位置，再拼接位移模长，单位 m |
-| `observation.images.front` | `[480,640,3]` | RGB，uint8 |
-| `observation.images.front_depth_z16` | `[480,640,1]` | 无损深度，uint16，模拟环境每个计数代表 1 mm |
-| `aux.time_*_ns` | 各 `[1]` | RGB、深度、从臂反馈、指令的时间戳，int64 |
+每次打开终端，在仓库根目录激活对应环境。笔记本执行
 
-S4 按零基下标排列，采用 Python 左闭右开切片。关节位置 `[0:6]` 用 rad，关节速度 `[6:12]` 用 rad/s，TCP 位置 `[12:15]` 用 m，旋转 `[15:21]` 依次存放旋转矩阵的前两列。夹爪开度 `[21]` 用 m，夹爪反馈力矩 `[22]` 约定为 N·m。真实 SDK 的反馈可用性、单位和标定仍待核对。
+```bash
+conda activate lerobot-cuda
+python -m pip check
+python scripts/check_backend.py --backend cuda
+```
 
-每帧从深度反投影到基座系，裁剪工作区，体素降采样，再执行确定性最远点采样。有效候选点不足 512 个、旋转无效或时间差超过 10 ms 均拒绝写入。相机外参、点云半径及运动学映射都是模拟参数，不能用于真机。
+训练机执行
 
-## 策略与视图
+```bash
+conda activate lerobot-rocm
+python -m pip check
+python scripts/check_backend.py --backend rocm
+```
 
-原始数据同时保存两种动作。[PiperTrainingView](lerobot-main/src/lerobot/datasets/piper/action_selector.py) 读取时才把所选标签、时间窗口、填充掩码和统计量映射到 LeRobot 的 `action`。输入只包含两帧 S4 和所选几何。点云保持米制，状态和动作使用均值与标准差归一化。观测索引为 `[-1,0]`，动作索引为 `[-1,…,14]`。轨迹边缘在同一 episode 内补帧。
+`pip check` 应显示 `No broken requirements found.`。[后端检查](scripts/check_backend.py)会打印显卡型号与 PyTorch 构建，并检查编码器反向传播、Conv1d、AdamW 和权重回读。通过时会显示 `PASS  cuda` 或 `PASS  rocm`。本机已通过 CPU 和 CUDA 检查。使用结束后运行 `conda deactivate`。
 
-| 配置 | 输入 | 编码器 |
-|---|---|---|
-| A | XYZ | PointNet++ |
-| B | 位移与距离 | PointNet++ |
-| C | XYZ | 末端关系 PointNet++ |
-| D（默认） | 位移与距离 | 末端关系 PointNet++ |
+## 4. 常见环境问题
 
-[共用配置](configs/policy/flowdp3.yaml) 配合 [J7](configs/policy/flowdp3_j7.yaml) 和 [E10](configs/policy/flowdp3_e10.yaml)。模型由 LeRobot 的 `make_policy` 和视图元数据创建，使用 `encode_observation` 检查输入。编码器使用随机初始权重。完整流匹配网络、损失、求解器和实机推理尚未实现，相关接口会显式拒绝运行。
-
-## 项目入口
-
-- [机器人与只读采样接口](lerobot-main/src/lerobot/robots/piper/) · [模拟 RGB-D](lerobot-main/src/lerobot/cameras/realsense/rgbd_snapshot.py) · [点云计算](lerobot-main/src/lerobot/processor/piper_geometry/)
-- [数据字段](lerobot-main/src/lerobot/common/piper.py) · [录制及读取](lerobot-main/src/lerobot/datasets/piper/) · [FlowDP3](lerobot-main/src/lerobot/policies/flowdp3/) · [测试](tests/test_piper.py)
-- [实施手册与日程](PIPER_FLOWDP3_PLAN.md) · [ChArUco 打印说明](PIPER_FLOWDP3_PLAN.md#board) · [拓竹 A1 双料模型](calibration/charuco_a1/A1_AMS_flush.3mf)
-- [两机环境](environments/README.md) · [第三方来源和许可](THIRD_PARTY_NOTICES.md)
-
-下一阶段先核对 PiPER V3 被动监听能否同步得到完整的 23 维反馈和主臂目标，再验证 D435i、标定及实测时延。V0.1 不打开 CAN、不连接相机，`send_action` 始终拒绝执行。
+- **找不到项目模块**　用 `python -c "import sys, lerobot; print(sys.executable, lerobot.__file__)"` 核对解释器属于所选 Conda 环境，源码来自当前仓库的 `lerobot-main/src`。若路径错误，进入仓库根目录重新执行对应的本地安装命令。
+- **显卡检查失败**　先确认系统能识别设备，再用 `python scripts/check_backend.py --backend cpu` 单独检查 CPU 依赖。CPU 通过后仍需验证对应 GPU。
+- **用户级包冲突**　激活环境后检查 `echo "$PYTHONNOUSERSITE"`，预期值为 `1`。若刚修改过环境变量，请重新激活环境。

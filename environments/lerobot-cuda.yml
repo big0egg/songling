@@ -1,0 +1,14 @@
+# Linux x86_64, NVIDIA laptop. Install the local project from the repo root afterwards.
+name: lerobot-cuda
+variables:
+  PYTHONNOUSERSITE: "1"
+channels:
+  - https://repo.anaconda.com/pkgs/main
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip>=24
+  - pip:
+      - --index-url https://download.pytorch.org/whl/cu128
+      - torch==2.9.1+cu128
+      - torchvision==0.24.1+cu128

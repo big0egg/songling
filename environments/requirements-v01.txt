@@ -1,0 +1,9 @@
+# Shared V0.1 offline dataset and encoder checks. The Conda YAML selects the PyTorch build.
+numpy==2.5.5
+opencv-python-headless==4.11.0.86
+torchcodec==0.8.1
+datasets==5.2.0
+pyarrow==26.0.1
+PyYAML==6.0.5
+pytest==9.2.0
+ruff==0.17.7
