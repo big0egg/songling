@@ -1,0 +1,7 @@
+task: "Pick up the block and place it in the box"
+fps: 10
+interface: can0
+queue_capacity: 8
+max_sync_ms: 10
+# Pilot cutoff, separate from the observation tolerance. Tune from replay.
+max_action_delay_ms: 100

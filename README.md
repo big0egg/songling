@@ -29,12 +29,14 @@ conda activate lerobot-cuda
 python -m pip install -c environments/constraints-cuda.txt -r environments/requirements-v01.txt -e './lerobot-main[dataset,hardware]'
 ```
 
-**V0.2 采集笔记本追加依赖**　已有 `lerobot-cuda` 的电脑直接运行下面三行。只做离线模拟或 AMD 训练可跳过。PiPER SDK 采用已验证 V3 解码的预发布版 0.7.0a1。系统工具 `ip`、`candump` 和 `timeout` 分别来自 Ubuntu 的 `iproute2`、`can-utils` 和 `coreutils`，只在现场监听时需要。
+**V0.2～V0.3 采集笔记本追加依赖**　PiPER SDK 采用已验证 V3 解码的预发布版 0.7.0a1。CAN 日志回放、标定采样回读和真机录制使用同一份依赖。只做 V0.1 模拟或 AMD 训练可跳过。现场监听还用到 Ubuntu 的 `iproute2`、`can-utils` 和 `coreutils`，录制界面需要本地图形桌面和 Tk。
 
 ```bash
 conda activate lerobot-cuda
 python -m pip install -c environments/constraints-cuda.txt -r environments/requirements-v02.txt
 python -m pip check
+python -c 'import tkinter, cv2, can, piper_sdk, pyrealsense2, pyarrow; from PIL import ImageTk'
+command -v ip candump timeout stdbuf
 ```
 
 ### 2.2 AMD 训练机

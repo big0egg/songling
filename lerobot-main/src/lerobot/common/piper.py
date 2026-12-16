@@ -18,6 +18,14 @@ GRIP = ("gripper_width",)
 STATE_NAMES = JOINTS + tuple(f"dq{i}" for i in range(1, 7)) + POSE + GRIP + ("gripper_effort",)
 ACTION_NAMES = {ACTION_JOINT: JOINTS + GRIP, ACTION_EE: POSE + GRIP}
 POINTS = 512
+MIN_WIDTH_M = -0.001
+
+
+def correct_width(width_m: float) -> float:
+    """P01 and P02 share the closed-jaw tolerance. Keep signed source samples separately."""
+    if not np.isfinite(width_m) or width_m < MIN_WIDTH_M:
+        raise ValueError("invalid gripper width below -1 mm or not finite")
+    return max(0.0, float(width_m))
 
 
 def vector(values: ArrayLike, size: int, name: str) -> np.ndarray:
@@ -37,8 +45,7 @@ def checked_pose(pose: ArrayLike) -> np.ndarray:
 
 def build_state(q: ArrayLike, dq: ArrayLike, tcp_pose: ArrayLike, width: float, effort: float) -> np.ndarray:
     """Fixed S4. Effort is reported gripper torque, not a contact force."""
-    if width < 0:
-        raise ValueError("negative measured gripper width")
+    width = correct_width(width)
     return np.concatenate(
         (
             vector(q, 6, "q"),
@@ -54,8 +61,6 @@ def build_actions(
 ) -> dict[str, np.ndarray]:
     """Generate both labels from one target, never from the measured state."""
     q = vector(target_q, 6, "joint target")
-    grip = vector([width], 1, "target width")
-    if width < 0:
-        raise ValueError("negative target gripper width")
+    grip = vector([correct_width(width)], 1, "target width")
     pose = checked_pose(forward_kinematics(q))
     return {ACTION_JOINT: np.concatenate((q, grip)), ACTION_EE: np.concatenate((pose, grip))}

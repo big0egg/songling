@@ -2,7 +2,7 @@
 
 先按 [README.md](README.md) 完成环境配置。[实施手册](PIPER_FLOWDP3_PLAN.md)记录已完成的实验、标定方案和后续日程。
 
-**V0.2 支持[真机只读验证](#passive)。** PiPER 日志回放与 D435i 检查分开运行。实机状态、动作标签和相机同步还需验证，暂不写入正式示教数据集。第 1～5 节仍为 V0.1 离线模拟流程，运行时不打开 CAN 或相机。
+**V0.3 的[录制、回放和导出](#v03)已通过离线验证。** 第 1～5 节保留 V0.1 模拟流程，第 7 节用于单设备检查。首次现场联调、指尖 TCP、独立三维检查与保持规则仍待验收。
 
 ## 1. 运行一次完整检查
 
@@ -107,7 +107,7 @@ S4 按零基下标排列，采用 Python 左闭右开切片。关节位置 `[0:6
 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 python -m pytest -q tests
 ```
 
-根目录的 [11 项模拟测试](tests/test_piper.py)覆盖固定 S4、双标签、无效输入、RGB-D、三条轨迹边界、配置恢复和 A/B/C/D 四组编码器。[19 项 V0.2 测试](tests/test_piper_monitor.py)只使用合成日志和模拟接口，覆盖拆帧、时序、负开度、目标与反馈隔离、监听前后检查。未安装可选 CAN 依赖时自动跳过该文件。
+根目录的[模拟测试](tests/test_piper.py)覆盖固定 S4、双标签、RGB-D、轨迹边界和 A/B/C/D 编码器。[监听测试](tests/test_piper_monitor.py)、[同步测试](tests/test_piper_sync.py)和[录制测试](tests/test_piper_recording.py)使用合成数据与模拟接口。未安装可选 CAN 依赖时会跳过相关回放测试。
 
 | 现象 | 检查位置 |
 |---|---|
@@ -131,8 +131,8 @@ python -m lerobot.scripts.piper_monitor --log data/verification/2026-12-16/silen
 ```
 
 - `feedback_groups` 为完整的状态、末端、关节、夹爪及六路高速反馈组数。以 `0x2A1` 为起点，本机 200 Hz 记录采用组内跨度小于 3 ms 的保守筛选。缺帧、重复或超时的组丢弃。多通道、时间倒退、扩展帧或标为发送的帧会中止分析。
-- `s4_numeric_passes` 只检查数值约束。控制器末端还需转换到抓取中心，电机转速与关节速度的对应关系也需核实。查看 `s4_numeric_rejections` 判断夹爪开度等异常，禁止自行取绝对值或补零。
-- `target_id_counts` 列出标准目标和两组候选偏移 ID 的计数。`standard_target_candidates` 只统计以 `0x155` 开始、3 ms 内齐全的标准关节与夹爪候选组，要求夹爪为非负行程目标且状态字为 1、无置零标志。仅凭这些值不能证明来源或时序正确。未取得主臂目标时不生成动作。
+- `s4_numeric_passes` 只检查数值约束。P01、P02 开度均按闭区间 [−1.00, 0] mm 归零，正值不变，更小的负值拒绝。保留有符号原值，力矩也保留符号。`target_width_corrections` 和 `feedback_width_corrections` 分别统计修正数。
+- `target_id_counts` 列出标准目标和两组候选偏移 ID 的计数。`standard_target_candidates` 统计以 `0x155` 开始、3 ms 内齐全的有效关节与夹爪候选组，要求夹爪为行程目标且状态字为 1、无置零标志。旧报告里的负开度拒绝数沿用 V0.2 原始统计。
 - [现场入口](lerobot-main/src/lerobot/scripts/piper_monitor.py) 的 `--interface` 与 `--log` 互斥。只在另行确认的现场监听窗口中使用。要求接口已开启、硬件静默、1 Mbit/s。入口只检查接口和调用 `candump`，不会启停接口、切换模式或自动重连。谁启用接口，谁负责关闭并检查 TX。当前接口保持关闭即可离线回放。
 
 ### 7.2 单独检查 D435i
@@ -144,5 +144,87 @@ python scripts/check_d435i.py --seconds 60
 只打开唯一一台 D435i。预热后按 640 × 480、30 Hz 同组读取 RGB 和 Z16，逐帧在深度相机坐标系反投影并核对有效点数。报告包含内参、深度比例、帧号断点、时间戳、无效深度比例和首帧抽样复核结果。时间差仅比较同一时钟域的 RGB 和深度。此步骤不使用模拟外参，不保存图像或点云。
 
 两条命令都可以添加 `--report 文件路径`，将统计写入已有目录的新 JSON 文件。本机结果见[手册的 V0.2 验收记录](PIPER_FLOWDP3_PLAN.md#v02)。
+
+<a id="v03"></a>
+
+## 8. V0.3 示教录制与离线导出
+
+### 8.1 先做离线检查
+
+在仓库根目录运行。以下命令无需设备或管理员权限。本机已生成 `data/runs/v03/diagnostic.json`，在其他机器上需要自己的标定批次。仅创建新文件，已有输出请改名。
+
+```bash
+conda activate lerobot-cuda
+export HF_HUB_OFFLINE=1
+python -m pytest -q tests calibration/tests
+python -m lerobot.scripts.piper_replay --log data/verification/2026-12-16/listen30-p0i8oNMJ/silent.log.gz
+mkdir -p data/runs/v03
+export SESSION=data/calibration/session_01
+export DIAG=data/runs/v03/diagnostic.json
+test -f "$DIAG" || python -m calibration.workspace "$SESSION" --out "$DIAG"
+python -m lerobot.scripts.piper_replay --session "$SESSION" --workspace "$DIAG"
+```
+
+第一条回放只用 CAN，以首帧为起点统计完整的 100 ms 区间。30 秒样本应有 286 个含有效目标的区间和 13 个空档。第二条回放逐组读取静态深度和同期日志。未提供工具参数时使用控制器末端 E 做诊断，结果标注 `diagnostic_E_only`，无法作为正式指尖坐标导出。
+
+### 8.2 准备正式标定
+
+1. 按[标定说明](calibration/README.md)复核留出结果和装夹提示。工具原点 G 为 P02 两指尖端中点。`T_E_M` 描述标定板位置，工具偏移需单独测量。
+2. 在 `data/runs/v03/tool.json` 填入键 `T_E_G`，值为实测的 4×4 刚体变换矩阵，平移单位 m。也可使用键 `pivot_T_B_E`，值为至少 5 个 4×4 实测位姿，要求指尖中点对准同一固定点、朝向充分变化。枢轴求解沿用 E 的轴向，输出偏移和各姿态残差。手眼标定的 35 组自由位姿不满足固定点条件。
+3. `points.json` 包含 `depth_xyz_m` 与 `base_xyz_m` 两组对应的 N×3 米制坐标，至少 9 个不同点、覆盖多个高度，基座坐标须独立实测。要求 RMS ≤5 mm、最大值 ≤10 mm。
+4. 复核[工作区范围](configs/pointcloud/workspace_real.yaml)、P01 到 P02 关节顺序、方向与开度同尺度映射。初始范围仅供试验。完成实测并认可上述条件后才使用 `--reviewed`。相机、基座或工具变化后重新验证。
+
+```bash
+export WS=data/runs/v03/workspace.json
+python -m calibration.workspace "$SESSION" --tool data/runs/v03/tool.json \
+  --points data/runs/v03/points.json --reviewed --out "$WS"
+```
+
+### 8.3 现场采集
+
+**以下命令会打开相机和只读监听，须另行取得当次现场授权。** 使用已开启的硬件 LISTEN-ONLY、1 Mbit/s 接口。程序检查设备序列号、相机参数和接口状态，监测 TX 与 RX 错误计数，不改变接口状态、不调用机械臂控制接口。现场由一人负责设备启停。
+
+```bash
+# 诊断试采。600 个采样时刻约 60 秒，另一次用 6000 检查 10 分钟
+python -m lerobot.scripts.piper_record --live --diagnostic --workspace "$DIAG" \
+  --root data/recordings/diagnostic --layout bench --slots 600
+
+# 正式示教。完成标定及试采后单独运行
+python -m lerobot.scripts.piper_record --live --workspace "$WS" --layout A01
+```
+
+只显示 RGB 和原生深度。空格开始或停止，P 暂停预览，采集仍继续。停止后按 S 标记成功，F 记录失败原因或人工干预，R 保留本次并重录，Q 退出，尚未确认的片段标为中断。保留终端打印的轨迹目录。首次试采看 `quality.json` 的采样数、缺帧原因、同步误差、处理耗时、队列、字节数和估算剩余时长。
+
+| 每条轨迹目录中的文件 | 用途 |
+|---|---|
+| `rgb/`、`depth/` | 无损 PNG，保留原生 Z16 |
+| `point_cloud/`、`vector_distance/` | 录制时每个有效观测生成的 XYZ 和相对位移、模长，共用 512 个点 |
+| `can.log.gz`、`can_arrival_ns.i64` | 原始高频 CAN 日志及逐行对应的主机单调接收时刻，后者为小端 int64 |
+| `frames.parquet` | 原始序号、时钟、插值反馈、开度原值及修正、目标或缺失原因、基线标签 |
+| `calibration.json`、`recording.json` | 标定快照、配置与时钟映射 |
+| `journal.jsonl`、`quality.json`、`metadata.json` | 采样日志、质量统计和完成标记。异常时检查 `aborted.json`，未完成的轨迹无法导出 |
+
+### 8.4 检查轨迹并导出 LeRobot v3
+
+将 `EP` 换成实际目录。检查程序从 CAN 重算状态与标签，并用 Z16 重建逐帧 XYZ。可用 `--frame` 选有效原始序号，查看 XY、XZ、YZ 投影，橙色为参考点。诊断轨迹可回读和出图，正式导出只接受同一标定版本的成功轨迹。
+
+```bash
+export EP=data/recordings/pick_place/episode_替换为实际编号
+python -m lerobot.scripts.piper_replay --episodes "$EP" --frame 0 --plot data/runs/v03/frame0.png
+python -m lerobot.scripts.piper_replay --episodes "$EP" --export data/pick_place_v1_observed
+```
+
+`--episodes` 可接多个目录。缺失段会切断 LeRobot episode。按 `meta/piper.json` 中的原始轨迹与布局划分训练及验证集，同一条示教切出的片段须保持同组。原始索引和时间随帧写入，`meta/alignment_*.parquet` 保存每次导出的判定，包括未解决的时刻。
+
+**静止时的处理**　依照 [leader.md](leader.md)，采集时不等待主臂。以深度帧时间为锚，在当前区间选第一组有效目标，动作延迟上限暂为 100 ms，可在[任务配置](configs/task/pick_place_real.yaml)调整。观测同步单独检查，初始容差为 10 ms。无目标时仍保留观测，原始动作填 NaN，基线导出只用 `observed`。
+
+保持规则须先独立验证。将证据编号 `evidence`、最大年龄 `max_age_ms`、关节波动上限 `max_joint_range_deg`、速度上限 `max_speed_rad_s` 和开度波动上限 `max_width_range_mm` 写入同一 JSON。程序检查字段和阈值，证据的适用性由实验人员复核。验证后才运行下面的可选命令。
+
+```bash
+python -m lerobot.scripts.piper_replay --episodes "$EP" \
+  --hold-rule data/runs/v03/hold_rule.json --export data/pick_place_v2_repaired
+```
+
+符合条件时取同一连续片段内最近的高频目标，标为 `held` 并保存真实源时间和年龄。原始 `action_valid=false` 保持不变。启动无历史、无效目标、超时或反馈中断均不得补齐。未解决的动作不会进入训练窗口。两种导出均不修改原始文件。
 
 [模拟机器人](lerobot-main/src/lerobot/robots/piper/) · [数据录制](lerobot-main/src/lerobot/datasets/piper/) · [点云计算](lerobot-main/src/lerobot/processor/piper_geometry/) · [FlowDP3](lerobot-main/src/lerobot/policies/flowdp3/) · [标定板打印](PIPER_FLOWDP3_PLAN.md#board) · [第三方来源](THIRD_PARTY_NOTICES.md)

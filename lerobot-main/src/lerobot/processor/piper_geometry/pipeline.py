@@ -1,5 +1,7 @@
 """Deterministic reference pipeline for rectified Z16 pinhole images."""
 
+from time import perf_counter_ns
+
 import numpy as np
 from numpy.typing import ArrayLike
 
@@ -83,15 +85,39 @@ class PointCloudPipeline:
         self.rays = pixels @ (t[:3, :3] @ np.linalg.inv(k)).T
         self.origin = t[:3, 3]
 
-    def __call__(self, depth: np.ndarray, tcp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def __call__(
+        self, depth: np.ndarray, tcp: np.ndarray, metrics: dict | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         if depth.dtype != np.uint16 or depth.shape != self.rays.shape[:2]:
             raise ValueError("expected Z16 depth matching calibration resolution")
+        start = perf_counter_ns()
         points = self.rays * (depth.astype(np.float32) * self.depth_scale)[..., None] + self.origin
+        projected = perf_counter_ns()
         valid = (depth > 0) & ((points >= self.lower) & (points <= self.upper)).all(axis=-1)
         cloud = points[valid]
+        cropped = perf_counter_ns()
         # Keep actual points, ordered by voxel. Avoid averaging points across depth edges.
         voxels = np.floor((cloud - self.lower) / self.voxel_size).astype(np.int64)
         cell_ids = np.ravel_multi_index(voxels.T, self.grid_shape)
         _, indices = np.unique(cell_ids, return_index=True)
+        filtered = perf_counter_ns()
+        if metrics is not None:
+            metrics.update(
+                depth_points=int(np.count_nonzero(depth)),
+                crop_points=len(cloud),
+                voxel_points=len(indices),
+                project_ms=(projected - start) / 1e6,
+                crop_ms=(cropped - projected) / 1e6,
+                voxel_ms=(filtered - cropped) / 1e6,
+            )
         xyz = farthest_points(cloud[indices], POINTS)
-        return xyz, vector_distance(xyz, tcp)
+        sampled = perf_counter_ns()
+        relative = vector_distance(xyz, tcp)
+        if metrics is not None:
+            end = perf_counter_ns()
+            metrics.update(
+                fps_ms=(sampled - filtered) / 1e6,
+                vector_ms=(end - sampled) / 1e6,
+                geometry_ms=(end - start) / 1e6,
+            )
+        return xyz, relative

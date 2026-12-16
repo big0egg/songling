@@ -105,7 +105,7 @@ git worktree list
 
 ### Agent 2 · TCP、相机外参与点云几何
 
-**负责文件**　[独立标定模块](calibration/READMD.md)及其 `calibration/tests/`、`L/processor/piper_geometry/`、`configs/pointcloud/`。可新增 `tests/test_piper_geometry.py`。示教录制的相机采集接口由 3 维护。
+**负责文件**　[独立标定模块](calibration/README.md)及其 `calibration/tests/`、`L/processor/piper_geometry/`、`configs/pointcloud/`。可新增 `tests/test_piper_geometry.py`。示教录制的相机采集接口由 3 维护。
 
 1. 对照[量板说明](PIPER_FLOWDP3_PLAN.md#board)核实已打印标定板的实测记录。缺少数据时先用已知变换、合成角点及留出样本测试求解、方向、单位和残差。模拟参数不得写成真机标定版本。
 2. 依据[标定方案](PIPER_FLOWDP3_PLAN.md#calib)核对多姿态 FK、TCP 和相机外参。实测需 20～30 组拟合位姿、至少 5 组独立留出位姿和至少 9 个独立三维检查点。三维误差初始目标为 RMS ≤5 mm、最大值 ≤10 mm。

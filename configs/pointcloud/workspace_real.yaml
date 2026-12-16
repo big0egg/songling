@@ -1,0 +1,5 @@
+# Initial P02 base-frame bounds in m. Review against the block, box and finger tips.
+lower: [0.0, -0.30, -0.05]
+upper: [0.60, 0.30, 0.45]
+voxel_size: 0.008
+num_points: 512

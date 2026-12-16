@@ -48,7 +48,6 @@ wandb/
 /calibration/*
 !/calibration/charuco_a1/
 !/calibration/README.md
-!/calibration/READMD.md
 !/calibration/*.py
 !/calibration/tests/
 /calibration/tests/*

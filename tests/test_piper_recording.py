@@ -1,0 +1,349 @@
+"""Exercise the live-format recorder and LeRobot v3 export entirely offline."""
+
+import gzip
+import io
+import json
+import struct
+import threading
+from unittest.mock import Mock, patch
+
+import numpy as np
+import pytest
+from lerobot.cameras.realsense.rgbd_snapshot import mock_snapshot
+from lerobot.cameras.realsense.rgbd_stream import Capture, HostClock, frameset
+from lerobot.common.piper import ACTION_EE, ACTION_JOINT, STATE
+from lerobot.datasets import LeRobotDataset
+from lerobot.datasets.piper import DEPTH, PiperTrainingView
+from lerobot.datasets.piper.real_recorder import RawEpisode
+from lerobot.datasets.piper.replay import REPO_ID, export, observation, review
+from lerobot.datasets.piper.synchronizer import PERIOD, HoldRule
+from lerobot.policies import FlowDP3Config
+from lerobot.processor.piper_geometry.calibration import Workspace, digest
+from lerobot.robots.piper.stream import read_log
+from lerobot.scripts.piper_record import PassiveLog, _Archive, run
+from lerobot.scripts.piper_replay import plot
+
+pytest.importorskip("can")
+pytest.importorskip("piper_sdk")
+CONFIG = {
+    "fps": 10,
+    "queue_capacity": 4,
+    "max_sync_ms": 10,
+    "max_action_delay_ms": 100,
+    "task": "Synthetic V0.3",
+}
+LINK = {"tx_delta": 0, "rx_dropped": 0, "rx_errors": 0}
+START = 1_000_000_000
+ZERO = bytes(8)
+
+
+def fixture_workspace():
+    profile = {
+        "schema": "piper-workspace-v3",
+        "status": "synthetic",
+        "camera": {
+            "fps": 30,
+            "depth_scale_m": 0.0010000000474974513,
+            "depth": {
+                "width": 640,
+                "height": 480,
+                "coeffs": [0] * 5,
+                "fx": 600,
+                "fy": 600,
+                "cx": 319.5,
+                "cy": 239.5,
+            },
+        },
+        "T_B_D": np.eye(4).tolist(),
+        "T_E_G": np.eye(4).tolist(),
+        "crop": {
+            "lower": [-0.2, -0.2, 0.6],
+            "upper": [0.2, 0.2, 0.8],
+            "voxel_size": 0.008,
+            "num_points": 512,
+        },
+    }
+    return Workspace(profile | {"calibration_id": digest(profile)})
+
+
+def fake_log(n):
+    def line(t, k, payload):
+        return f"({t / 1e6:.6f}) can0 {k:03X}#{payload.hex()}\n"
+
+    for index in range(-1, 20 * n + 2):
+        t = 1_000_000 + 5000 * index
+        payload = {
+            0x2A8: struct.pack(">ihBB", -140, -103, 0x40, 0),
+            0x2A2: struct.pack(">ii", 200000, 0),
+        }
+        for j, k in enumerate([*range(0x2A1, 0x2A9), *range(0x251, 0x257)]):
+            yield line(t + 100 * j, k, payload.get(k, ZERO))
+        if index >= 0 and index // 20 != 2 and index % 20 in (0, 16):
+            for j, k in enumerate([0x155, 0x156, 0x157, 0x159]):
+                data = {
+                    0x155: struct.pack(">ii", index, 0),
+                    0x159: struct.pack(">ihBB", -1000, 0, 1, 0),
+                }
+                yield line(t + 2000 + 100 * j, k, data.get(k, ZERO))
+
+
+def capture(i):
+    return Capture(
+        mock_snapshot(START + i * PERIOD, 640, 480),
+        {"color_frame": i * 3, "depth_frame": i * 3 + 5},
+    )
+
+
+def record(root, n=19):
+    episode = RawEpisode(root, fixture_workspace(), CONFIG, 0, "A")
+    try:
+        with gzip.open(root / "can.log.gz", "wt") as log:
+            log.writelines(fake_log(n))
+        _, events = read_log(root / "can.log.gz")
+        feedback = [e for e in events if not e.target]
+        for i in range(n):
+            episode.submit(START + i * PERIOD, capture(i), feedback)
+            episode.queue.join()
+        result = episode.finish("success", LINK)
+        assert (
+            result["slots"] == result["observations"] == n
+            and result["trainable"] == n - 1
+        )
+    finally:
+        episode.close()
+
+
+def test_real_format_roundtrip(tmp_path):
+    raw = tmp_path / "raw"
+    record(raw)
+    meta, ws, rows = review(raw)
+    assert (
+        meta["slots"] == 19
+        and rows[2]["observation_valid"]
+        and not rows[2]["action_valid"]
+    )
+    assert np.isnan(rows[2]["action_raw"]).all()
+    assert rows[0]["target_corrected"] and rows[0]["feedback_corrected"]
+    assert rows[0]["state"][21] == 0 and rows[0]["state"][22] == pytest.approx(-0.103)
+    plot(observation(raw, ws, rows[2]), tmp_path / "check.png")
+    with pytest.raises(ValueError, match="review"):
+        export([raw], tmp_path / "real")
+    dest = tmp_path / "base"
+    manifest = export([raw], dest, synthetic=True)
+    assert [s["length"] for s in manifest["segments"]] == [2, 16]
+    data = LeRobotDataset(
+        REPO_ID, root=dest, video_backend="pyav", depth_output_unit="mm"
+    )
+    assert len(data) == 18 and data[2]["aux.original_frame_index"].item() == 3
+    for i in (0, 1, 2, 17):
+        item = data[i]
+        assert item[STATE].shape == (23,)
+        assert item[ACTION_EE][-1].item() == item[ACTION_JOINT][-1].item() == 0
+        np.testing.assert_allclose(
+            item[ACTION_EE][:9],
+            ws.target_pose(item[ACTION_JOINT][:6].numpy()),
+            atol=1e-6,
+        )
+        np.testing.assert_array_equal(
+            item[DEPTH].squeeze().numpy(), capture(i + int(i >= 2)).snapshot.depth
+        )
+    for key in (ACTION_EE, ACTION_JOINT):
+        view = PiperTrainingView(dest, FlowDP3Config(action_key=key), repo_id=REPO_ID)
+        assert view[1]["action_is_pad"][2:].all()
+        assert not view[3]["action_is_pad"].any()
+    repaired = tmp_path / "repaired"
+    rule = HoldRule("synthetic", 150, 0.1, 0.1, 0.3)
+    result = export([raw], repaired, rule, synthetic=True)
+    assert result["segments"][0]["length"] == 19
+    held = LeRobotDataset(REPO_ID, root=repaired, video_backend="pyav")[2]
+    assert (
+        held["aux.action_held"].item() == 1 and held["aux.action_observed"].item() == 0
+    )
+    assert held["aux.time_target_ns"].item() == START + 182_000_000
+    assert held[ACTION_JOINT][0].item() == pytest.approx(np.deg2rad(0.036))
+    assert review(raw)[2][2]["action_source"] == "unresolved"
+    with pytest.raises(FileExistsError):
+        export([raw], dest, synthetic=True)
+
+
+def test_queue_full_journal_and_missing_slots(tmp_path):
+    root = tmp_path / "overflow"
+    episode = RawEpisode(
+        root, fixture_workspace(), CONFIG | {"queue_capacity": 1}, 0, "A"
+    )
+    started, release = threading.Event(), threading.Event()
+    original = episode._store
+
+    def wait(*args):
+        started.set()
+        release.wait(4)
+        original(*args)
+
+    episode._store = wait
+    try:
+        episode.submit(START, capture(0), [])
+        assert started.wait(2)
+        episode.submit(START + PERIOD, capture(1), [])
+        episode.submit(START + 2 * PERIOD, capture(2), [])
+        episode.submit(START + 3 * PERIOD, None, [])
+    finally:
+        release.set()
+        episode.abort("interrupted")
+    assert [r["observation_error"] for r in episode.rows] == [
+        "feedback_unbracketed"
+    ] * 2 + ["queue_full", "missing_frameset"]
+    assert not (root / "metadata.json").exists()
+    assert json.loads((root / "aborted.json").read_text())["slots"] == 4
+    for line in (root / "journal.jsonl").read_text().splitlines():
+        assert "frame_index" in json.loads(line)
+
+
+def test_write_failure_has_no_commit_marker(tmp_path):
+    root = tmp_path / "disk"
+    episode = RawEpisode(root, fixture_workspace(), CONFIG, 0, "A")
+    with patch("lerobot.datasets.piper.real_recorder.cv2.imwrite", return_value=False):
+        episode.submit(START, capture(0), [])
+        with pytest.raises(OSError):
+            episode.abort("disk error")
+    assert (
+        episode.rows[0]["observation_error"] == "write_failed"
+        and not (root / "metadata.json").exists()
+    )
+    with pytest.raises(FileExistsError):
+        RawEpisode(root, fixture_workspace(), CONFIG, 0, "A")
+
+
+def test_no_link_changes(tmp_path):
+    link = {
+        "ifindex": 1,
+        "stats64": {
+            "rx": {"packets": 1, "errors": 0, "dropped": 0},
+            "tx": {"packets": 0},
+        },
+    }
+    with (
+        patch(
+            "lerobot.scripts.piper_record._link",
+            side_effect=[link, link | {"ifindex": 2}],
+        ),
+        pytest.raises(RuntimeError),
+    ):
+        PassiveLog(tmp_path, "can0", 0)._check()
+    text = "".join(fake_log(1))
+    log, stamps = io.StringIO(), io.BytesIO()
+    assert "".join(_Archive(io.StringIO(text), log, stamps)) == log.getvalue() == text
+    assert len(stamps.getvalue()) == 8 * len(text.splitlines())
+
+
+def test_reject_tampered_workspace():
+    ws = fixture_workspace()
+    with pytest.raises(ValueError, match="hash"):
+        Workspace(ws.profile | {"status": "reviewed"})
+
+
+def fake_frameset(i):
+    frames = Mock()
+    snap = capture(i).snapshot
+    for sensor, image in (
+        (frames.get_color_frame(), snap.rgb),
+        (frames.get_depth_frame(), snap.depth),
+    ):
+        sensor.get_data.return_value = image
+        sensor.get_timestamp.return_value = snap.depth_ns / 1e6
+        sensor.get_frame_timestamp_domain.return_value = "timestamp_domain.global_time"
+        sensor.get_frame_number.return_value = i * 3 + 5
+    return frames
+
+
+def test_capture_clock_checks():
+    clock = HostClock(START, START // 2)
+    received = HostClock(START + 30_000_000, START // 2 + 30_000_000)
+    frames = fake_frameset(0)
+    cap = frameset(frames, clock, received)
+    assert cap.snapshot.depth_ns == START // 2
+    assert cap.metadata["depth_source_ns"] == START
+    with pytest.raises(ValueError, match="clock step"):
+        frameset(frames, clock, HostClock(START, START))
+    frames.get_depth_frame().get_frame_timestamp_domain.return_value = "hardware_clock"
+    with pytest.raises(ValueError, match="global_time"):
+        frameset(frames, clock, received)
+
+
+def test_operator_loop_no_hardware(tmp_path):
+    clock = HostClock(START, START)
+    pipe, view = Mock(), Mock()
+    pipe.wait_for_frames.side_effect = [fake_frameset(i) for i in (0, 0, 1, 2, 3)]
+    view.poll.side_effect = ["space", None, None, "s", "q"]
+    source = tmp_path / "source.log"
+    source.write_text("".join(fake_log(2)))
+    _, events = read_log(source)
+
+    def stub(root, interface, offset):
+        with gzip.open(root / "can.log.gz", "wt") as f:
+            f.writelines(fake_log(2))
+        from contextlib import nullcontext
+
+        bus = Mock(counters=LINK, target_ns=None)
+        bus.snapshot.return_value = [e for e in events if not e.target]
+        return nullcontext(bus)
+
+    with (
+        patch("lerobot.scripts.piper_record.PassiveLog", side_effect=stub),
+        patch.object(
+            HostClock,
+            "now",
+            side_effect=[
+                clock,
+                clock,
+                clock,
+                clock,
+                HostClock(START + PERIOD, START + PERIOD),
+                HostClock(START + 2 * PERIOD, START + 2 * PERIOD),
+                HostClock(START + 2 * PERIOD, START + 2 * PERIOD),
+            ],
+        ),
+    ):
+        run(
+            pipe,
+            view,
+            fixture_workspace(),
+            CONFIG | {"interface": "can0"},
+            tmp_path,
+            "A",
+            2,
+        )
+    (root,) = tmp_path.glob("episode_*")
+    meta, _, rows = review(root)
+    assert len(rows) == 2 and meta["outcome"] == "success"
+    assert all(row["trainable"] for row in rows)
+
+
+def test_full_receiver_mock(tmp_path):
+    link = {
+        "ifindex": 1,
+        "stats64": {
+            "rx": {"packets": 1, "errors": 0, "dropped": 0},
+            "tx": {"packets": 0},
+        },
+    }
+    after = json.loads(json.dumps(link))
+    after["stats64"]["rx"]["packets"] = 200
+    process = Mock(
+        stdout=io.StringIO("".join(fake_log(1))), stderr=io.StringIO(), returncode=0
+    )
+    process.poll.return_value = None
+    with (
+        patch("lerobot.scripts.piper_record._link", side_effect=[link, after]),
+        patch(
+            "lerobot.scripts.piper_record.subprocess.Popen", return_value=process
+        ) as popen,
+        patch.object(PassiveLog, "snapshot"),
+        PassiveLog(tmp_path, "can0", 0) as bus,
+    ):
+        bus.thread.join(2)
+    assert bus.counters["tx_delta"] == 0 and bus.failure is None
+    assert popen.call_args.args[0][-4:] == ["candump", "-L", "-d", "can0"]
+    assert len(bus.feedback) > 12 and bus.target_ns is not None
+    assert (tmp_path / "can_arrival_ns.i64").stat().st_size == 8 * len(
+        list(fake_log(1))
+    )

@@ -55,7 +55,7 @@ def build_frame(
         raise ValueError("invalid timestamps or synchronization tolerance exceeded")
     if snapshot.rgb.dtype != np.uint8 or snapshot.rgb.shape != (*snapshot.depth.shape, 3):
         raise ValueError("expected uint8 RGB matched to depth resolution")
-    if geometry.depth_scale != 0.001:
+    if not np.isclose(geometry.depth_scale, 0.001, rtol=1e-6, atol=0):
         raise ValueError("v0.1 Z16 storage expects one millimetre per count")
     state = vector(sample.state, len(STATE_NAMES), STATE)
     checked_pose(state[12:21])

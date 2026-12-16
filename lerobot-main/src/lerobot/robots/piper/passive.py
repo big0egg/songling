@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, TextIO
 
 import numpy as np
 
-from lerobot.common.piper import build_state
+from lerobot.common.piper import MIN_WIDTH_M, build_state, correct_width
 from lerobot.utils.import_utils import _can_available, require_package
 
 if TYPE_CHECKING or _can_available:
@@ -80,6 +80,7 @@ def analyze_log(stream: TextIO) -> dict:
     times, spans, widths, efforts, speeds = [], [], [], [], []
     first, first_target = {}, {}
     targets = invalid_targets = 0
+    corrected_targets = corrected_feedback = 0
     start = last = None
     channel = None
     for frame in CanutilsLogReader(stream):
@@ -112,16 +113,19 @@ def analyze_log(stream: TextIO) -> dict:
         if cycle is target:
             grip = msg.arm_gripper_ctrl_v3
             # Only an enabled width command without clear-error or zero-setting flags.
-            if grip.status_code != 1 or grip.set_zero != 0 or grip.grippers_val < 0:
+            raw_width = grip.grippers_val / 1_000_000
+            if grip.status_code != 1 or grip.set_zero != 0 or raw_width < MIN_WIDTH_M:
                 invalid_targets += 1
                 continue
             targets += 1
+            corrected_targets += int(raw_width < 0)
             if not first_target:
                 first_target = {
                     "q_rad": np.deg2rad(
                         [getattr(msg.arm_joint_ctrl, f"joint_{i}") / 1000 for i in range(1, 7)]
                     ).tolist(),
-                    "width_m": grip.grippers_val * 1e-6,
+                    "raw_width_m": raw_width,
+                    "width_m": correct_width(raw_width),
                 }
             continue
 
@@ -151,7 +155,8 @@ def analyze_log(stream: TextIO) -> dict:
         widths.append(measured.grippers_val / 1000)
         try:
             # This only exercises the numeric S4 checks. Speed and tool transforms are uncalibrated.
-            build_state(q, speed, _pose(pose), widths[-1] / 1000, efforts[-1])
+            build_state(q, speed, _pose(pose), measured.grippers_val / 1_000_000, efforts[-1])
+            corrected_feedback += int(measured.grippers_val < 0)
         except ValueError as exc:
             rejects[str(exc)] += 1
 
@@ -177,6 +182,8 @@ def analyze_log(stream: TextIO) -> dict:
         "motor_speed_max_rad_s": np.max(speeds, axis=0).tolist() if speeds else [],
         "gripper_mode_counts": dict(modes),
         "width_mm": _summary(widths),
+        "feedback_width_corrections": corrected_feedback,
+        "target_width_corrections": corrected_targets,
         "effort_Nm": _summary(efforts),
         "s4_numeric_rejections": dict(rejects),
         "s4_numeric_passes": len(times) - rejects.total(),

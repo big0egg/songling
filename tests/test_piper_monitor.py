@@ -49,12 +49,12 @@ def test_feedback_units_and_missing_target() -> None:
     )
 
 
-@pytest.mark.parametrize("width,mode", [(-140, 0), (17000, 1)])
+@pytest.mark.parametrize("width,mode", [(-1001, 0), (17000, 1)])
 def test_invalid_measured_width(width: int, mode: int) -> None:
     report = analyze_log(io.StringIO("".join(_feedback(width, mode))))
     assert report["s4_numeric_passes"] == 0 and report["s4_numeric_rejections"]
     if mode == 0:
-        assert report["width_mm"]["min"] == -0.14
+        assert report["width_mm"]["min"] == -1.001
     else:
         assert not report["width_mm"]
 
@@ -78,7 +78,14 @@ def test_no_reuse_between_feedback_cycles(fault: str) -> None:
 
 @pytest.mark.parametrize(
     "value,mode,zero,valid",
-    [(10000, 1, 0, True), (-140, 1, 0, False), (0, 5, 0, False), (0, 1, 174, False)],
+    [
+        (10000, 1, 0, True),
+        (-140, 1, 0, True),
+        (-1000, 1, 0, True),
+        (-1001, 1, 0, False),
+        (0, 5, 0, False),
+        (0, 1, 174, False),
+    ],
 )
 def test_target_is_independent_of_feedback(
     value: int, mode: int, zero: int, valid: bool
@@ -94,7 +101,9 @@ def test_target_is_independent_of_feedback(
     assert report["standard_target_candidates"] == int(valid)
     assert report["target_gripper_rejections"] == int(not valid)
     if valid:
-        assert report["first_target"]["width_m"] == pytest.approx(0.01)
+        assert report["first_target"]["width_m"] == pytest.approx(max(value, 0) / 1e6)
+        assert report["first_target"]["raw_width_m"] == pytest.approx(value / 1e6)
+        assert report["target_width_corrections"] == int(value < 0)
         assert report["first_target"]["q_rad"][0] == pytest.approx(-np.pi / 2)
 
 
