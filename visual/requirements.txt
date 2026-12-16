@@ -1,0 +1,10 @@
+# Offline plotting, Python 3.10+
+numpy>=1.24
+Pillow>=10
+pyarrow>=14
+matplotlib>=3.8
+plotly>=5.20
+# t-SNE from cached features
+scikit-learn>=1.3
+# Point cloud verification
+pytest>=7
