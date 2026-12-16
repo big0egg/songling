@@ -13,7 +13,7 @@
 
 ```bash
 python -m lerobot.scripts.piper_record --live --diagnostic \
-  --workspace data/runs/v03/diagnostic.json \
+  --workspace data/runs/v03/diagnostic_2048.json \
   --root data/runs --layout bench --slots 300
 ```
 
@@ -32,7 +32,9 @@ python -m lerobot.scripts.piper_record --live \
 | 停止后 | S 保存成功轨迹，F 记录失败原因，R 保留本次并重录 |
 | 退出 | Q 退出，未确认的片段标为中断 |
 
-D435i 以 30 Hz 采集 RGB 和深度，按 10 Hz 保存。每帧以深度时间对齐 P02 反馈，得到 23 维状态。原始深度经反投影、基座变换、裁剪、体素降采样和最远点采样，得到 512 个点。每个点减去同帧抓取中心，再附上距离，生成 `[512,4]` 矢量点云。诊断模式使用控制器末端作参考。
+D435i 以 30 Hz 采集 RGB 和深度，按 10 Hz 保存。每帧以深度时间对齐 P02 反馈，得到 23 维状态。将原生深度反投影到 P02 基座系，在 X [0.03, 0.65]、Y [−0.35, 0.30]、Z [−0.02, 0.35] m 内裁剪，做 8 mm 体素降采样，再用最远点采样（FPS）取 2,048 点。保存 `[2048,3]` XYZ，每个点减去同帧抓取中心并附上距离，生成 `[2048,4]` 矢量点云。诊断模式使用控制器末端作参考。
+
+录制实际使用 `--workspace` 所指 JSON 的 `crop` 参数。新工作区使用[当前配置](configs/pointcloud/workspace_real.yaml)生成，旧的 `diagnostic.json` 仍为 512 点。回读时按各自存档核验。若出现 `queue_full`，该帧未写入，需要检查录制负载并重录。
 
 ### 回读与导出
 

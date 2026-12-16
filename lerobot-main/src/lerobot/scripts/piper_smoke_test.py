@@ -41,7 +41,8 @@ def verify(root: Path, task: MockTask, frames: int) -> None:
             delta = row[CLOUD].numpy() - expected.state[12:15]
             np.testing.assert_array_equal(row[DISTANCE][:, :3].numpy(), delta)
             np.testing.assert_allclose(row[DISTANCE][:, 3].numpy(), np.linalg.norm(delta, axis=-1), atol=1e-6)
-    print(f"PASS  {len(data)} synthetic frames | RGB + Z16 | S4 [23] | XYZ [512,3] + vectors [512,4]")
+    n = geometry.num_points
+    print(f"PASS  {len(data)} synthetic frames | RGB + Z16 | S4 [23] | XYZ [{n},3] + vectors [{n},4]")
     for cfg in task.policies:
         view = PiperTrainingView(root, cfg)
         batch = next(iter(DataLoader(view, batch_size=2, shuffle=False)))

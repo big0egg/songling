@@ -31,7 +31,7 @@ def pilot(session: Path, ws: Workspace) -> dict:
             z16 = np.array(f)
         state = np.array(row["state"], dtype=np.float32)
         xyz, vectors = ws.geometry(z16, state[12:15], row)
-        check_geometry(xyz, vectors, state)
+        check_geometry(xyz, vectors, state, ws.geometry.num_points)
         metrics.append(row)
     if not metrics:
         raise ValueError("no samples")

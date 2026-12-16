@@ -3,7 +3,16 @@
 from dataclasses import dataclass, field
 from math import isfinite
 
-from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, CLOUD, DISTANCE, POINTS, STATE, STATE_NAMES
+from lerobot.common.piper import (
+    ACTION_JOINT,
+    ACTION_NAMES,
+    CLOUD,
+    DISTANCE,
+    POINTS,
+    STATE,
+    STATE_NAMES,
+    check_point_count,
+)
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 
 
@@ -12,6 +21,7 @@ from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTr
 class FlowDP3Config(PreTrainedConfig):
     action_key: str = ACTION_JOINT
     ablation: str = "D"
+    num_points: int | None = None
     n_obs_steps: int = 2
     horizon: int = 16
     n_action_steps: int = 8
@@ -35,6 +45,11 @@ class FlowDP3Config(PreTrainedConfig):
             raise ValueError("FlowDP3 v0.1 uses 2 observation steps, horizon 16 and 8 action steps")
         if not all(isfinite(r) and r > 0 for r in (self.radius1, self.radius2)):
             raise ValueError("point grouping radii must be positive and finite")
+        if self.num_points is None:
+            # Old saved configs include the input shape but have no explicit num_points.
+            cloud = (self.input_features or {}).get(self.cloud_key)
+            self.num_points = cloud.shape[0] if cloud and cloud.shape else POINTS
+        check_point_count(self.num_points)
         inputs, outputs = self.expected_features()
         self.input_features = self.input_features or inputs
         self.output_features = self.output_features or outputs
@@ -52,7 +67,9 @@ class FlowDP3Config(PreTrainedConfig):
         return (
             {
                 STATE: PolicyFeature(FeatureType.STATE, (len(STATE_NAMES),)),
-                self.cloud_key: PolicyFeature(FeatureType.ENV, (POINTS, 3 if self.cloud_key == CLOUD else 4)),
+                self.cloud_key: PolicyFeature(
+                    FeatureType.ENV, (self.num_points, 3 if self.cloud_key == CLOUD else 4)
+                ),
             },
             {"action": PolicyFeature(FeatureType.ACTION, (self.action_dim,))},
         )

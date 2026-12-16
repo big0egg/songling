@@ -75,9 +75,9 @@ def write_viewer(frame, raw, indices, view, dmax, reference, path):
     )
     modes = [
         (f"原始点云 · {len(chosen):,}", [0]),
-        ("采样点云 · 512", [1]),
+        (f"采样点云 · {len(dist)}", [1]),
         (f"矢量叠加 · {len(indices)}", [2, 4, 5]),
-        ("完整矢量 · 512", [3, 4, 5]),
+        (f"完整矢量 · {len(dist)}", [3, 4, 5]),
     ]
     buttons = []
     for name, layers in modes:

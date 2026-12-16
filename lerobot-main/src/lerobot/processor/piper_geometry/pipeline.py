@@ -5,7 +5,7 @@ from time import perf_counter_ns
 import numpy as np
 from numpy.typing import ArrayLike
 
-from lerobot.common.piper import POINTS, vector
+from lerobot.common.piper import check_point_count, vector
 
 
 def farthest_points(points: np.ndarray, count: int) -> np.ndarray:
@@ -17,10 +17,14 @@ def farthest_points(points: np.ndarray, count: int) -> np.ndarray:
     chosen = np.empty(count, dtype=np.intp)
     nearest = np.full(len(points), np.inf, dtype=np.float32)
     index = np.linalg.norm(points - points.mean(axis=0), axis=1).argmax()
+    # Copy once so each FPS iteration can scan three contiguous coordinate arrays.
+    x, y, z = np.ascontiguousarray(points.T)
     for i in range(count):
         chosen[i] = index
-        delta = points - points[index]
-        np.minimum(nearest, np.einsum("ij,ij->i", delta, delta), out=nearest)
+        squared = (x - x[index]) ** 2
+        squared += (y - y[index]) ** 2
+        squared += (z - z[index]) ** 2
+        np.minimum(nearest, squared, out=nearest)
         index = nearest.argmax()
         if i + 1 < count and nearest[index] <= 0:
             raise ValueError("not enough distinct points")
@@ -48,8 +52,7 @@ class PointCloudPipeline:
         voxel_size: float,
         num_points: int,
     ) -> None:
-        if num_points != POINTS:
-            raise ValueError(f"PiPER v0.1 requires {POINTS} points")
+        self.num_points = check_point_count(num_points)
         if (
             min(width, height, depth_scale, voxel_size) <= 0
             or not np.isfinite([depth_scale, voxel_size]).all()
@@ -110,7 +113,7 @@ class PointCloudPipeline:
                 crop_ms=(cropped - projected) / 1e6,
                 voxel_ms=(filtered - cropped) / 1e6,
             )
-        xyz = farthest_points(cloud[indices], POINTS)
+        xyz = farthest_points(cloud[indices], self.num_points)
         sampled = perf_counter_ns()
         relative = vector_distance(xyz, tcp)
         if metrics is not None:

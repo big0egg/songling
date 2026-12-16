@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>PiPER · 轨迹回放</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<main>
+  <header>
+    <svg class="mark" viewBox="0 0 26 26" aria-hidden="true"><path d="M1 1h10v10H1zM15 1h10v10H15zM1 15h10v10H1z"/><path d="M16 14l10 6-10 6z" fill="#f2f7fc"/></svg>
+    <h1>PiPER <span>轨迹回放</span></h1>
+    <span id="source"></span>
+    <span id="reference"></span>
+  </header>
+  <section class="views" aria-label="同帧四画面">
+    <article>
+      <h2><b>RGB</b><span id="size"></span></h2>
+      <div class="screen"><canvas id="rgb" aria-label="彩色图"></canvas></div>
+    </article>
+    <article>
+      <h2><b>RGB-D</b><span class="legend"><span id="near"></span><i id="depthScale"></i><span id="far"></span></span></h2>
+      <div class="screen"><canvas id="rgbd" aria-label="彩色与配准深度叠加图"></canvas></div>
+    </article>
+    <article>
+      <h2><b>点云</b><span id="points"></span></h2>
+      <div class="screen spatial"><canvas id="cloud" aria-label="P02 基座系采样点云"></canvas></div>
+    </article>
+    <article>
+      <h2><b>矢量点云</b><span class="legend">0<i id="vectorScale"></i><span id="limit"></span></span></h2>
+      <div class="screen spatial"><canvas id="vectors" aria-label="同帧参考点到采样点的矢量"></canvas></div>
+    </article>
+    <div id="notice" hidden></div>
+  </section>
+  <section class="controls" aria-label="回放控制">
+    <div class="timeline">
+      <output id="clock">00:00.00</output>
+      <input id="seek" type="range" min="0" value="0" step="1" aria-label="按帧定位">
+      <output id="duration"></output>
+    </div>
+    <div class="toolbar">
+      <button id="prev" title="上一帧 (←)" aria-label="上一帧"><svg viewBox="0 0 24 24"><path d="M5 4h2v16H5zm14 0L8 12l11 8z"/></svg></button>
+      <button id="play" title="播放或暂停 (空格)" aria-label="播放"><svg viewBox="0 0 24 24"><path id="icon" d="M6 3L21 12 6 21Z"/></svg></button>
+      <button id="next" title="下一帧 (→)" aria-label="下一帧"><svg viewBox="0 0 24 24"><path d="M17 4h2v16h-2zm-12 0 11 8-11 8z"/></svg></button>
+      <output id="number"></output>
+      <span class="space"></span>
+      <span class="hint">拖动旋转 · 滚轮缩放</span>
+      <button id="reset" title="重置两个点云视角 (R)">复位</button>
+      <button id="loop" aria-pressed="false" title="循环播放">循环</button>
+      <select id="speed" aria-label="播放速度">
+        <option value="0.25">0.25×</option><option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+      </select>
+    </div>
+  </section>
+</main>
+<script id="archive" type="application/json">[<!--FRAMES-->]</script>
+<script id="meta" type="application/json"><!--META--></script>
+<script>/*SCRIPT*/</script>
+</body>
+</html>

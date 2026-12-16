@@ -8,10 +8,10 @@ import numpy as np
 
 if __package__:
     from . import plotting as style
-    from .frames import Frame, N, Recording, dataset_frame
+    from .frames import Frame, Recording, dataset_frame
 else:
     import plotting as style
-    from frames import Frame, N, Recording, dataset_frame
+    from frames import Frame, Recording, dataset_frame
 
 MODES = ("01_raw", "02_fps", "03_overlay", "04_vectors")
 
@@ -39,7 +39,7 @@ def camera(frame, path=None, elev=34, azim=119):
     ):
         raise ValueError("无效的相机范围或角度")
     if not in_view(np.vstack([frame.origin, frame.xyz]), limits).all():
-        raise ValueError("展示范围必须包含矢量起点和全部 512 个采样点")
+        raise ValueError("展示范围必须包含矢量起点和全部采样点")
     return params
 
 
@@ -88,7 +88,7 @@ def draw(ax, mode, frame, raw, indices, view, mapper):
             depthshade=False,
         )
         return
-    visible = indices if mode == 2 else np.arange(N)
+    visible = indices if mode == 2 else np.arange(len(frame.xyz))
     starts = np.broadcast_to(frame.origin, (len(visible), 3))
     lines = np.stack([starts, frame.xyz[visible]], axis=1)
     ax.add_collection3d(
@@ -121,9 +121,9 @@ def static_figures(frame, raw, indices, view, out, dpi, dmax):
     mapper = plt.cm.ScalarMappable(colors.Normalize(0, dmax), cmap="viridis")
     titles = [
         "原始点云   /   RGB 投影",
-        f"采样点云   /   FPS  {N} 点",
+        f"采样点云   /   FPS  {len(frame.xyz)} 点",
         f"矢量叠加   /   {len(indices)} 条",
-        f"完整矢量   /   {N} 条",
+        f"完整矢量   /   {len(frame.xyz)} 条",
     ]
     ref = reference_label(frame)
     for modes, name in [([i], key) for i, key in enumerate(MODES)] + [(range(4), "comparison")]:
@@ -211,7 +211,7 @@ def render(
         raw_points=len(points),
         raw_in_view=int(mask.sum()),
         rgb_in_view=int((mask & valid).sum()),
-        sampled_points=N,
+        sampled_points=len(frame.xyz),
         vector_indices=indices.tolist(),
         distance_limits_m=[0.0, float(dmax)],
         max_errors=errors,
@@ -267,7 +267,7 @@ def main():
         )
     except (ValueError, OSError, KeyError, RuntimeError, ImportError) as exc:
         p.error(str(exc))
-    print(f"帧 {result['frame_index']} · 基准 {result['reference']} · {N} 点 · {args.output_dir}")
+    print(f"帧 {result['frame_index']} · 基准 {result['reference']} · {result['sampled_points']} 点 · {args.output_dir}")
 
 
 if __name__ == "__main__":

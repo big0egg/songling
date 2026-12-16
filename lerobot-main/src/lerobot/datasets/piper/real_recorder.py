@@ -33,10 +33,10 @@ def write_table(path: Path, rows: list[dict]) -> None:
         pq.write_table(table, sink, compression="zstd")
 
 
-def check_geometry(xyz: np.ndarray, vectors: np.ndarray, state: np.ndarray) -> None:
+def check_geometry(xyz: np.ndarray, vectors: np.ndarray, state: np.ndarray, num_points: int) -> None:
     if (
-        xyz.shape != (512, 3)
-        or vectors.shape != (512, 4)
+        xyz.shape != (num_points, 3)
+        or vectors.shape != (num_points, 4)
         or not np.isfinite(xyz).all()
         or not np.isfinite(vectors).all()
         or (vectors[:, 3] < 0).any()
@@ -143,7 +143,7 @@ class RawEpisode:
             )
             state = np.asarray(row["state"], dtype=np.float32)
             xyz, vectors = self.workspace.geometry(snap.depth, state[12:15], row)
-            check_geometry(xyz, vectors, state)
+            check_geometry(xyz, vectors, state, self.workspace.geometry.num_points)
         except ValueError as exc:
             row["observation_error"] = str(exc)
             return

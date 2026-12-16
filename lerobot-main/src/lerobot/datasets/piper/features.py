@@ -12,6 +12,7 @@ from lerobot.common.piper import (
     POINTS,
     STATE,
     STATE_NAMES,
+    check_point_count,
     checked_pose,
     vector,
 )
@@ -23,13 +24,14 @@ DEPTH = "observation.images.front_depth_z16"
 CLOCKS = ("aux.time_rgb_ns", "aux.time_depth_ns", "aux.time_feedback_ns", "aux.time_target_ns")
 
 
-def piper_features(width: int, height: int) -> dict:
+def piper_features(width: int, height: int, num_points: int = POINTS) -> dict:
+    check_point_count(num_points)
     features = {
         key: {"dtype": "float32", "shape": (len(names),), "names": list(names)}
         for key, names in {STATE: STATE_NAMES, **ACTION_NAMES}.items()
     }
     for key, channels in ((CLOUD, 3), (DISTANCE, 4)):
-        features[key] = {"dtype": "float32", "shape": (POINTS, channels), "names": ["point", "channel"]}
+        features[key] = {"dtype": "float32", "shape": (num_points, channels), "names": ["point", "channel"]}
     for key, channels in ((RGB, 3), (DEPTH, 1)):
         features[key] = {
             "dtype": "image",

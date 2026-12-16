@@ -17,8 +17,15 @@ POSE = TCP + ROT6D
 GRIP = ("gripper_width",)
 STATE_NAMES = JOINTS + tuple(f"dq{i}" for i in range(1, 7)) + POSE + GRIP + ("gripper_effort",)
 ACTION_NAMES = {ACTION_JOINT: JOINTS + GRIP, ACTION_EE: POSE + GRIP}
-POINTS = 512
+POINTS = 2048
 MIN_WIDTH_M = -0.001
+
+
+def check_point_count(count: int) -> int:
+    """Use the recorded size for existing PiPER episodes, including the original 512-point format."""
+    if not isinstance(count, int) or count not in (512, POINTS):
+        raise ValueError(f"expected 512 or {POINTS} PiPER points, got {count}")
+    return count
 
 
 def correct_width(width_m: float) -> float:

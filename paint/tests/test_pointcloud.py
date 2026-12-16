@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from visual.frames import Frame, Recording, dataset_frame
+from paint.frames import Frame, Recording, dataset_frame
 
 
 @pytest.fixture
@@ -86,7 +86,7 @@ def test_reject_inconsistent_frame(frame, fault):
 
 def test_cache_and_selection(frame, tmp_path):
     pytest.importorskip("matplotlib")
-    from visual.pointcloud import camera, vector_indices
+    from paint.pointcloud import camera, vector_indices
 
     frame.save(tmp_path / "frame.npz")
     restored = Frame.load(tmp_path / "frame.npz")
@@ -163,7 +163,7 @@ def test_raw_and_lerobot_agree_without_action(frame, tmp_path):
 def test_render_outputs(frame, tmp_path):
     pytest.importorskip("matplotlib")
     pytest.importorskip("plotly")
-    from visual.pointcloud import MODES, render
+    from paint.pointcloud import MODES, render
 
     out = tmp_path / "out"
     result = render(frame, out, vectors=16, dpi=60, export_ply=True)

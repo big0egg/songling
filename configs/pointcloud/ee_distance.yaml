@@ -2,4 +2,4 @@
 lower: [0.10, -0.22, -0.01]
 upper: [0.60, 0.22, 0.40]
 voxel_size: 0.008
-num_points: 512
+num_points: 2048

@@ -9,7 +9,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-N = 512
 TOL = 1e-5
 
 
@@ -109,10 +108,14 @@ class Frame:
             k = cam[stream]
             if data.dtype != dtype or data.shape != (k["height"], k["width"], *tail):
                 raise ValueError(f"{stream} 图像类型或尺寸与标定不匹配")
-        for arr, shape in ((self.xyz, (N, 3)), (self.distance, (N, 4)), (self.state, (23,))):
+        crop = self.profile["crop"]
+        # Archives from the first recorder may omit num_points.
+        n = crop.get("num_points", 512)
+        if not isinstance(n, int) or n not in (512, 2048):
+            raise ValueError("不支持的录制点数")
+        for arr, shape in ((self.xyz, (n, 3)), (self.distance, (n, 4)), (self.state, (23,))):
             if arr.shape != shape or not np.isfinite(arr).all():
                 raise ValueError(f"需要有限数组 {shape}")
-        crop = self.profile["crop"]
         if np.any(self.xyz < np.asarray(crop["lower"]) - TOL) or np.any(
             self.xyz > np.asarray(crop["upper"]) + TOL
         ):
@@ -123,8 +126,8 @@ class Frame:
         # Reproject the actual stored samples. Never run another FPS pass for the figure.
         points_d = transform(self.xyz, np.linalg.inv(self.profile["T_B_D"]))
         u, v, inside = project(points_d, cam["depth"])
-        if not inside.all() or not self.depth[v, u].all() or len(np.unique(v * self.depth.shape[1] + u)) != N:
-            raise ValueError("512 个点没有对应到 512 个独立有效深度像素")
+        if not inside.all() or not self.depth[v, u].all() or len(np.unique(v * self.depth.shape[1] + u)) != n:
+            raise ValueError(f"{n} 个点没有对应到 {n} 个独立有效深度像素")
         rebuilt = transform(unproject(u, v, self.depth, cam), self.profile["T_B_D"])
         errors = {
             "depth_xyz_m": float(np.max(np.abs(rebuilt - self.xyz))),
@@ -215,35 +218,52 @@ class Recording:
 
 def dataset_frame(root, episode, index):
     """Read a single exported PiPER v0.3 frame, including embedded RGB/Z16 PNGs."""
+    frames = list(dataset_frames(root, episode, index, index + 1))
+    if len(frames) != 1:
+        raise ValueError(f"需要唯一的数据集帧，得到 {len(frames)} 帧")
+    return frames[0]
+
+
+def dataset_frames(root, episode, start=0, stop=None):
+    """Stream one trajectory once, with bounded decoding of embedded image columns."""
     import pyarrow.dataset as ds
 
     root = Path(root)
     manifest = read_json(root / "meta/piper.json")
     if manifest["schema"] != "piper-v0.3":
         raise ValueError("需要包含标定的 PiPER v0.3 数据集")
-    rgb, depth = "observation.images.front", "observation.images.front_depth_z16"
-    state, cloud, vec = "observation.state", "observation.point_cloud", "observation.pointcloud_distance"
+    query = (ds.field("episode_index") == episode) & (ds.field("frame_index") >= start)
+    if stop is not None:
+        query &= ds.field("frame_index") < stop
+    source = ds.dataset(root / "data", format="parquet")
     columns = [
-        rgb,
-        depth,
-        state,
-        cloud,
-        vec,
+        "frame_index",
+        "observation.images.front",
+        "observation.images.front_depth_z16",
+        "observation.state",
+        "observation.point_cloud",
+        "observation.pointcloud_distance",
         "aux.original_frame_index",
         "aux.recording_index",
         "aux.time_depth_ns",
     ]
-    query = (ds.field("episode_index") == episode) & (ds.field("frame_index") == index)
-    rows = ds.dataset(root / "data", format="parquet").to_table(columns=columns, filter=query).to_pylist()
-    if len(rows) != 1:
-        raise ValueError(f"需要唯一的数据集帧，得到 {len(rows)} 帧")
-    row = rows[0]
+    batches = source.to_batches(
+        columns=columns, filter=query, batch_size=8, batch_readahead=1, fragment_readahead=1
+    )
+    for batch in batches:
+        for row in batch.to_pylist():
+            yield _dataset_observation(root, manifest, episode, row)
+
+
+def _dataset_observation(root, manifest, episode, row):
+    rgb, depth = "observation.images.front", "observation.images.front_depth_z16"
+    state, cloud, vec = "observation.state", "observation.point_cloud", "observation.pointcloud_distance"
     # LeRobot can serialize a length-one int64 feature as a scalar.
     recording = manifest["recordings"][np.asarray(row["aux.recording_index"]).item()]
     meta = {
         "source": str(root.resolve()),
         "dataset_episode": episode,
-        "dataset_frame": index,
+        "dataset_frame": row["frame_index"],
         "frame_index": np.asarray(row["aux.original_frame_index"]).item(),
         "episode_id": recording["episode_id"],
         "frame_timestamp_ns": np.asarray(row["aux.time_depth_ns"]).item(),

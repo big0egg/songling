@@ -33,7 +33,7 @@ def check_backend(backend: str) -> None:
     opt = torch.optim.AdamW(
         [*encoder.parameters(), *conv.parameters()], lr=1e-4, foreach=False
     )
-    xyz = torch.randn(1, 2, 512, 3, device=device) * 0.05
+    xyz = torch.randn(1, 2, config.num_points, 3, device=device) * 0.05
     cloud = torch.cat((xyz, xyz.norm(dim=-1, keepdim=True)), dim=-1)
     batch = {STATE: torch.randn(1, 2, 23, device=device), DISTANCE: cloud}
     embeddings = encoder.encode_observation(batch)

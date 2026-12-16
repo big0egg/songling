@@ -110,7 +110,7 @@ def observation(root: Path, ws: Workspace, row: dict) -> dict:
     xyz, vec = (
         np.load(root / k / f"{name}.npy", allow_pickle=False) for k in ("point_cloud", "vector_distance")
     )
-    check_geometry(xyz, vec, state)
+    check_geometry(xyz, vec, state, ws.geometry.num_points)
     rebuilt, _ = ws.geometry(depth, state[12:15])
     if not np.allclose(rebuilt, xyz, rtol=0, atol=1e-6):
         raise ValueError("cannot reproduce point cloud from Z16")
@@ -141,10 +141,6 @@ def training_frame(root: Path, ws: Workspace, row: dict, index: int, task: str) 
 def export(roots: list[Path], output: Path, rule: HoldRule | None = None, *, synthetic: bool = False) -> dict:
     if output.exists():
         raise FileExistsError(output)
-    features = piper_features(640, 480)
-    for fields, dtype in ((INT_FIELDS, "int64"), (FLOAT_FIELDS, "float32")):
-        for key in fields:
-            features["aux." + key] = {"dtype": dtype, "shape": (1,), "names": None}
     manifest = {
         "schema": "piper-v0.3",
         "synthetic": synthetic,
@@ -185,6 +181,10 @@ def export(roots: list[Path], output: Path, rule: HoldRule | None = None, *, syn
             manifest["recordings"].append(meta | {"quality": summarize(rows)})
             for part in segments(rows):
                 if dataset is None:
+                    features = piper_features(640, 480, ws.geometry.num_points)
+                    for fields, dtype in ((INT_FIELDS, "int64"), (FLOAT_FIELDS, "float32")):
+                        for key in fields:
+                            features["aux." + key] = {"dtype": dtype, "shape": (1,), "names": None}
                     dataset = LeRobotDataset.create(
                         repo_id=REPO_ID,
                         root=staging,

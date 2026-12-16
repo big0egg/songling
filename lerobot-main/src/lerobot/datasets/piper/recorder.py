@@ -39,13 +39,19 @@ class MockTask:
     def load(cls, path: Path) -> "MockTask":
         task = read_yaml(path)
         camera = read_yaml(path.parent / task["camera"])
+        pointcloud = read_yaml(path.parent / task["pointcloud"])
         fps = task["fps"]
         if not isinstance(fps, int) or not 0 < fps <= camera["fps"] or camera["fps"] % fps:
             raise ValueError("task fps must be a positive divisor of camera fps")
         policy = path.parent / task["policy"]
         base = read_yaml(policy)
         views = [
-            make_policy_config("flowdp3", **base, **read_yaml(policy.with_name(f"flowdp3_{key}.yaml")))
+            make_policy_config(
+                "flowdp3",
+                num_points=pointcloud["num_points"],
+                **base,
+                **read_yaml(policy.with_name(f"flowdp3_{key}.yaml")),
+            )
             for key in ("j7", "e10")
         ]
         if [cfg.action_key for cfg in views] != ["action_joint", "action_ee"]:
@@ -55,7 +61,7 @@ class MockTask:
             fps,
             PiperConfig(**read_yaml(path.parent / task["robot"])),
             camera,
-            read_yaml(path.parent / task["pointcloud"]),
+            pointcloud,
             (views[0], views[1]),
         )
 
@@ -74,7 +80,7 @@ def record_mock(root: Path, task: MockTask, frames: int, episodes: int = 1) -> N
     dataset = LeRobotDataset.create(
         repo_id=REPO_ID,
         root=root,
-        features=piper_features(width, height),
+        features=piper_features(width, height, geometry.num_points),
         fps=task.fps,
         use_videos=False,
         robot_type="piper_mock",

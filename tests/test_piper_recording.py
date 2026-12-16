@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from lerobot.cameras.realsense.rgbd_snapshot import mock_snapshot
 from lerobot.cameras.realsense.rgbd_stream import Capture, HostClock, frameset
-from lerobot.common.piper import ACTION_EE, ACTION_JOINT, STATE
+from lerobot.common.piper import ACTION_EE, ACTION_JOINT, CLOUD, DISTANCE, STATE
 from lerobot.datasets import LeRobotDataset
 from lerobot.datasets.piper import DEPTH, PiperTrainingView
 from lerobot.datasets.piper.real_recorder import RawEpisode
@@ -37,7 +37,7 @@ START = 1_000_000_000
 ZERO = bytes(8)
 
 
-def fixture_workspace():
+def fixture_workspace(num_points=2048):
     profile = {
         "schema": "piper-workspace-v3",
         "status": "synthetic",
@@ -60,7 +60,7 @@ def fixture_workspace():
             "lower": [-0.2, -0.2, 0.6],
             "upper": [0.2, 0.2, 0.8],
             "voxel_size": 0.008,
-            "num_points": 512,
+            "num_points": num_points,
         },
     }
     return Workspace(profile | {"calibration_id": digest(profile)})
@@ -94,8 +94,8 @@ def capture(i):
     )
 
 
-def record(root, n=19):
-    episode = RawEpisode(root, fixture_workspace(), CONFIG, 0, "A")
+def record(root, n=19, num_points=2048):
+    episode = RawEpisode(root, fixture_workspace(num_points), CONFIG, 0, "A")
     try:
         with gzip.open(root / "can.log.gz", "wt") as log:
             log.writelines(fake_log(n))
@@ -113,10 +113,12 @@ def record(root, n=19):
         episode.close()
 
 
-def test_real_format_roundtrip(tmp_path):
+@pytest.mark.parametrize("num_points", [512, 2048])
+def test_real_format_roundtrip(tmp_path, num_points):
     raw = tmp_path / "raw"
-    record(raw)
+    record(raw, num_points=num_points)
     meta, ws, rows = review(raw)
+    assert ws.geometry.num_points == num_points
     assert (
         meta["slots"] == 19
         and rows[2]["observation_valid"]
@@ -138,6 +140,8 @@ def test_real_format_roundtrip(tmp_path):
     for i in (0, 1, 2, 17):
         item = data[i]
         assert item[STATE].shape == (23,)
+        assert item[CLOUD].shape == (num_points, 3)
+        assert item[DISTANCE].shape == (num_points, 4)
         assert item[ACTION_EE][-1].item() == item[ACTION_JOINT][-1].item() == 0
         np.testing.assert_allclose(
             item[ACTION_EE][:9],
@@ -148,7 +152,9 @@ def test_real_format_roundtrip(tmp_path):
             item[DEPTH].squeeze().numpy(), capture(i + int(i >= 2)).snapshot.depth
         )
     for key in (ACTION_EE, ACTION_JOINT):
-        view = PiperTrainingView(dest, FlowDP3Config(action_key=key), repo_id=REPO_ID)
+        view = PiperTrainingView(
+            dest, FlowDP3Config(action_key=key, num_points=num_points), repo_id=REPO_ID
+        )
         assert view[1]["action_is_pad"][2:].all()
         assert not view[3]["action_is_pad"].any()
     repaired = tmp_path / "repaired"

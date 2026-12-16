@@ -87,7 +87,7 @@ def test_geometry_and_sync(task):
         sample = robot.sample(0)
     frame = build_frame(snapshot, sample, pipeline, 10, task.task)
     xyz = frame[CLOUD]
-    assert xyz.shape == (512, 3) and np.unique(xyz, axis=0).shape == xyz.shape
+    assert xyz.shape == (2048, 3) and np.unique(xyz, axis=0).shape == xyz.shape
     assert (xyz >= pipeline.lower).all() and (xyz <= pipeline.upper).all()
     np.testing.assert_allclose(xyz[:, 2].min(), 0, atol=1e-6)
     np.testing.assert_allclose(xyz[:, 2].max(), 0.05, atol=1e-6)
@@ -100,13 +100,33 @@ def test_geometry_and_sync(task):
         build_frame(
             snapshot, replace(sample, target_ns=10_000_001), pipeline, 10, task.task
         )
-    with pytest.raises(ValueError, match="need 512"):
+    with pytest.raises(ValueError, match="need 2048"):
         pipeline(np.zeros_like(snapshot.depth), sample.state[12:15])
     with pytest.raises(ValueError, match="distinct"):
         farthest_points(np.ones((512, 3)), 512)
     invalid = task.camera | {"base_from_depth": np.diag([-1, 1, 1, 1])}
     with pytest.raises(ValueError, match="rigid"):
         replace(task, camera=invalid).geometry()
+
+
+def test_fps_preserves_original_sampling_order():
+    # Include symmetric ties as well as a full, non-contiguous camera-sized input.
+    grid = np.indices((4, 4, 4), dtype=np.float32).reshape(3, -1).T
+    points = np.random.default_rng(3).random((6200, 4), dtype=np.float32)[:, :3]
+    for cloud, count in ((grid, len(grid)), (points, 2048)):
+        nearest = np.full(len(cloud), np.inf, dtype=np.float32)
+        index = np.linalg.norm(cloud - cloud.mean(axis=0), axis=1).argmax()
+        expected = []
+        for _ in range(count):
+            expected.append(index)
+            delta = cloud - cloud[index]
+            nearest = np.minimum(nearest, np.einsum("ij,ij->i", delta, delta))
+            index = nearest.argmax()
+        np.testing.assert_array_equal(farthest_points(cloud, count), cloud[expected])
+        if count == 2048:
+            np.testing.assert_array_equal(
+                farthest_points(cloud, 512), cloud[expected[:512]]
+            )
 
 
 def test_fixed_state_and_factory(tmp_path):
@@ -116,6 +136,13 @@ def test_fixed_state_and_factory(tmp_path):
         0,
     ] and cfg.action_delta_indices == list(range(-1, 15))
     assert cfg.input_features[STATE].shape == (23,) and cfg.action_dim == 10
+    assert cfg.input_features[DISTANCE].shape == (2048, 4)
+    legacy = FlowDP3Config(num_points=512)
+    assert FlowDP3Config(input_features=legacy.input_features).num_points == 512
+    with pytest.raises(ValueError, match="512 or 2048"):
+        FlowDP3Config(num_points=1024)
+    with pytest.raises(ValueError, match="S4"):
+        FlowDP3Config(num_points=2048, input_features=legacy.input_features)
     cfg.save_pretrained(tmp_path)
     assert FlowDP3Config.from_pretrained(tmp_path) == replace(
         cfg, pretrained_path=tmp_path
