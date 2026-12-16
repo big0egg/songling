@@ -48,6 +48,11 @@ wandb/
 /calibration/*
 !/calibration/charuco_a1/
 !/calibration/README.md
+!/calibration/READMD.md
+!/calibration/*.py
+!/calibration/tests/
+/calibration/tests/*
+!/calibration/tests/*.py
 
 # Vendored upstream automation and Git LFS test fixtures
 /lerobot-main/.github/

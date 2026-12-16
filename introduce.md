@@ -2,7 +2,7 @@
 
 先按 [README.md](README.md) 完成环境配置。[实施手册](PIPER_FLOWDP3_PLAN.md)记录已完成的实验、标定方案和后续日程。
 
-**V0.1 只支持离线模拟。** 先生成 RGB-D、从臂状态和主臂目标，计算逐帧点云，写入并回读 LeRobot Dataset v3，再分别验证关节和末端动作视图。整个过程不打开 CAN、不连接相机、不发送运动指令。后续真机任务是单臂抓取方块并放入盒中。
+**V0.2 支持[真机只读验证](#passive)。** PiPER 日志回放与 D435i 检查分开运行。实机状态、动作标签和相机同步还需验证，暂不写入正式示教数据集。第 1～5 节仍为 V0.1 离线模拟流程，运行时不打开 CAN 或相机。
 
 ## 1. 运行一次完整检查
 
@@ -107,7 +107,7 @@ S4 按零基下标排列，采用 Python 左闭右开切片。关节位置 `[0:6
 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 python -m pytest -q tests
 ```
 
-V0.1 的 [11 项项目测试](tests/test_piper.py)覆盖固定 S4、双标签、无效输入、RGB-D、三条轨迹边界、配置恢复和 A/B/C/D 四组编码器。这里的 `tests` 指仓库根目录的测试。
+根目录的 [11 项模拟测试](tests/test_piper.py)覆盖固定 S4、双标签、无效输入、RGB-D、三条轨迹边界、配置恢复和 A/B/C/D 四组编码器。[19 项 V0.2 测试](tests/test_piper_monitor.py)只使用合成日志和模拟接口，覆盖拆帧、时序、负开度、目标与反馈隔离、监听前后检查。未安装可选 CAN 依赖时自动跳过该文件。
 
 | 现象 | 检查位置 |
 |---|---|
@@ -115,5 +115,34 @@ V0.1 的 [11 项项目测试](tests/test_piper.py)覆盖固定 S4、双标签、
 | 提示 `will not overwrite` | 换一个新的输出目录，保留原数据 |
 | 提示 `need 512 candidates` | 检查[模拟相机](configs/camera/d435i.yaml)的深度比例、外参和[工作区](configs/pointcloud/ee_distance.yaml) |
 | 调用训练或动作接口出现 `NotImplementedError` | V0.1 的验证终点是观测编码。完整训练与推理的开发进度见[策略计划](PIPER_FLOWDP3_PLAN.md#policy) |
+
+<a id="passive"></a>
+
+## 7. V0.2 只读验证
+
+在仓库根目录激活 `lerobot-cuda`，按 [README](README.md) 安装 V0.2 依赖。以下两项可以独立运行。检查结果只用于诊断，程序正常退出表示完成统计。验收还需检查报告中的缺帧、开度、目标和时间戳。
+
+### 7.1 离线回放 PiPER 日志
+
+本机 12 月 16 日的原始日志在被 Git 忽略的 `data/` 下，其他机器可换成自己的单接口 `candump -L` 日志。以下命令不打开 CAN，也不需要管理员权限。
+
+```bash
+python -m lerobot.scripts.piper_monitor --log data/verification/2026-12-16/silent.log.gz
+```
+
+- `feedback_groups` 为完整的状态、末端、关节、夹爪及六路高速反馈组数。以 `0x2A1` 为起点，本机 200 Hz 记录采用组内跨度小于 3 ms 的保守筛选。缺帧、重复或超时的组丢弃。多通道、时间倒退、扩展帧或标为发送的帧会中止分析。
+- `s4_numeric_passes` 只检查数值约束。控制器末端还需转换到抓取中心，电机转速与关节速度的对应关系也需核实。查看 `s4_numeric_rejections` 判断夹爪开度等异常，禁止自行取绝对值或补零。
+- `target_id_counts` 列出标准目标和两组候选偏移 ID 的计数。`standard_target_candidates` 只统计以 `0x155` 开始、3 ms 内齐全的标准关节与夹爪候选组，要求夹爪为非负行程目标且状态字为 1、无置零标志。仅凭这些值不能证明来源或时序正确。未取得主臂目标时不生成动作。
+- [现场入口](lerobot-main/src/lerobot/scripts/piper_monitor.py) 的 `--interface` 与 `--log` 互斥。只在另行确认的现场监听窗口中使用。要求接口已开启、硬件静默、1 Mbit/s。入口只检查接口和调用 `candump`，不会启停接口、切换模式或自动重连。谁启用接口，谁负责关闭并检查 TX。当前接口保持关闭即可离线回放。
+
+### 7.2 单独检查 D435i
+
+```bash
+python scripts/check_d435i.py --seconds 60
+```
+
+只打开唯一一台 D435i。预热后按 640 × 480、30 Hz 同组读取 RGB 和 Z16，逐帧在深度相机坐标系反投影并核对有效点数。报告包含内参、深度比例、帧号断点、时间戳、无效深度比例和首帧抽样复核结果。时间差仅比较同一时钟域的 RGB 和深度。此步骤不使用模拟外参，不保存图像或点云。
+
+两条命令都可以添加 `--report 文件路径`，将统计写入已有目录的新 JSON 文件。本机结果见[手册的 V0.2 验收记录](PIPER_FLOWDP3_PLAN.md#v02)。
 
 [模拟机器人](lerobot-main/src/lerobot/robots/piper/) · [数据录制](lerobot-main/src/lerobot/datasets/piper/) · [点云计算](lerobot-main/src/lerobot/processor/piper_geometry/) · [FlowDP3](lerobot-main/src/lerobot/policies/flowdp3/) · [标定板打印](PIPER_FLOWDP3_PLAN.md#board) · [第三方来源](THIRD_PARTY_NOTICES.md)

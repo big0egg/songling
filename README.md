@@ -29,6 +29,14 @@ conda activate lerobot-cuda
 python -m pip install -c environments/constraints-cuda.txt -r environments/requirements-v01.txt -e './lerobot-main[dataset,hardware]'
 ```
 
+**V0.2 采集笔记本追加依赖**　已有 `lerobot-cuda` 的电脑直接运行下面三行。只做离线模拟或 AMD 训练可跳过。PiPER SDK 采用已验证 V3 解码的预发布版 0.7.0a1。系统工具 `ip`、`candump` 和 `timeout` 分别来自 Ubuntu 的 `iproute2`、`can-utils` 和 `coreutils`，只在现场监听时需要。
+
+```bash
+conda activate lerobot-cuda
+python -m pip install -c environments/constraints-cuda.txt -r environments/requirements-v02.txt
+python -m pip check
+```
+
 ### 2.2 AMD 训练机
 
 **此配置尚未在训练机上实测。** 先运行 `cat /etc/os-release`、`uname -r`、`rocminfo` 和 `rocm-smi`，核对显卡完整型号、系统、驱动和 GPU 可见性。参照 [AMD Radeon 支持矩阵](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.1.1/docs/compatibility/compatibilityrad/native_linux/native_linux_compatibility.html)。

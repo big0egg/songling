@@ -12,4 +12,4 @@ Songling V0.1 增加 PiPER 只读模拟接口、RGB-D 快照、点云处理、�
 
 ## 设备
 
-[松灵 PiPER SDK](https://github.com/agilexrobotics/piper_sdk) 和 RealSense SDK 是后续真机集成的依赖。当前 PiPER 离线测试不需要安装这两个 SDK。
+V0.2 在采集笔记本通过 [python-can](https://github.com/hardbyte/python-can) 读取日志，使用[松灵 PiPER SDK](https://github.com/agilexrobotics/piper_sdk) 的 V3 协议解码与正运动学，并用 [RealSense SDK](https://github.com/realsenseai/librealsense) 验证 RGB-D 和深度反投影。版本见[可选依赖](environments/requirements-v02.txt)。现场监听使用系统的 [can-utils](https://github.com/linux-can/can-utils)。仓库不分发上述设备库，V0.1 模拟录制和 AMD 训练环境无需安装这些额外依赖。
