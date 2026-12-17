@@ -93,6 +93,8 @@ def test_cache_and_selection(frame, tmp_path):
     assert restored.validate() == frame.validate()
     assert restored.meta == frame.meta
     assert replace(restored, profile=dict(frame.profile, status="reviewed", tcp={})).reference == "G"
+    demo = dict(frame.profile, status="demonstration", tcp={"method": "nominal"})
+    assert replace(restored, profile=demo).reference == "G"
     ids = vector_indices(frame.distance[:, 3], 32)
     assert len(np.unique(ids)) == 32
     assert np.all(np.diff(frame.distance[ids, 3]) >= 0)

@@ -64,7 +64,7 @@ def ply(path, xyz, rgb):
 def reference_label(frame):
     name = {"E": "控制器末端 E", "G": "抓取中心 G", "reference": "存档参考点"}[frame.reference]
     status = frame.profile["status"]
-    return name if status == "reviewed" else f"{name}  /  {status}"
+    return name if status in ("demonstration", "reviewed") else f"{name}  /  {status}"
 
 
 def draw(ax, mode, frame, raw, indices, view, mapper):

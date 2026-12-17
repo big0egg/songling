@@ -198,6 +198,8 @@ def run(pipe, view: Display, ws: Workspace, config: dict, base: Path, layout: st
     from tkinter import simpledialog
 
     mode = "仅诊断" if ws.profile["status"] == "diagnostic" else "正式"
+    if ws.profile["status"] == "demonstration" and ws.profile["tcp"]["method"] == "nominal":
+        mode = "示教（标称指尖）"
     while True:
         cap = frameset(pipe.wait_for_frames(2000), HostClock.now(), HostClock.now())
         key = view.poll(cap, f"{mode}预览   ·   Space 开始录制")

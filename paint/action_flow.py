@@ -67,7 +67,7 @@ class FlowTrace:
             raise ValueError("最终物理动作 [1:9] 与同一次推理的 8 步输出不一致")
         if action_key == "action_joint":
             if joint_to_tcp is None or frame.reference != "G":
-                raise ValueError("J7 需要对应的实测工具变换和 P02 正运动学")
+                raise ValueError("J7 需要对应的指尖工具变换和 P02 正运动学")
             positions = np.array([[array(joint_to_tcp(q[:6]))[:3] for q in chunk] for chunk in decoded])
         else:
             # E10 in this project contains absolute positions in the base frame.

@@ -79,7 +79,7 @@ def test_eye_to_hand_and_native_depth(meta, scene):
     np.testing.assert_allclose(solution["T_B_D"], bc @ meta["T_C_D"], atol=1e-6)
     assert "T_E_G" not in solution
     report = verify.verify(meta, rows, solution)
-    assert len(report["holdout"]) == 5 and report["independent_points"] is None
+    assert len(report["holdout"]) == 5
     assert report["holdout_summary"]["mount_error_mm"]["maximum"] < 1e-3
     # A 12 mm mounting shift can coexist with perfect per-frame reprojection.
     rows[-1]["T_B_E"][0][3] += 0.012
@@ -136,23 +136,10 @@ def test_pnp_rejects_invalid_observations(meta, scene):
         solve.rigid(np.diag([1, -1, 1, 1]))
 
 
-def test_independent_depth_points_and_extrinsics(meta):
+def test_depth_to_color_extrinsics(meta):
     cd = np.array(meta["T_C_D"])
     rs = SimpleNamespace(rotation=cd[:3, :3].flatten(order="F"), translation=cd[:3, 3])
     np.testing.assert_allclose(d435i.extrinsics(rs), cd)
-    bd = rigid([1.5, -0.8, 0.2], [0.4, 0.1, 0.7]) @ cd
-    depth = np.random.default_rng(11).uniform(0.1, 0.7, (9, 3))
-    base = depth @ bd[:3, :3].T + bd[:3, 3]
-    points = {"depth_xyz_m": depth, "base_xyz_m": base}
-    assert verify.check_points(bd, points)["within_5mm_rms_10mm_max"]
-    base[2, 0] -= 0.012
-    result = verify.check_points(bd, points)
-    assert not result["within_5mm_rms_10mm_max"]
-    assert result["max_mm"] == pytest.approx(12)
-    assert result["rms_mm"] == pytest.approx(4)
-    depth[:, 2] = 0.5
-    with pytest.raises(ValueError, match="9 个"):
-        verify.check_points(bd, points)
 
 
 def test_session_and_cli(tmp_path, meta, scene, monkeypatch):

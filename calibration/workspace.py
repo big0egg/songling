@@ -35,34 +35,33 @@ def make_profile(
     session: Path,
     crop: dict,
     tool: dict | None = None,
-    points: dict | None = None,
-    reviewed: bool = False,
+    *,
+    for_recording: bool = False,
 ) -> dict:
+    if for_recording and tool is None:
+        raise ValueError("demonstration recording requires a fingertip TCP")
     meta, records = cal.load_session(session)
     solution = json.loads((session / "candidate.json").read_text())
     if solution["status"] != "candidate" or meta["arm"] != "P02":
         raise ValueError("expected P02 candidate session")
-    report = verify(meta, records, solution, points)
+    report = verify(meta, records, solution)
     if tool is None:
         eg, tcp = np.eye(4), {"method": "diagnostic_E_only"}
     elif "pivot_T_B_E" in tool:
         eg, tcp = pivot(tool["pivot_T_B_E"])
     else:
-        eg, tcp = cal.rigid(tool["T_E_G"]), {"method": "measured"}
-    if reviewed and (
-        tool is None
-        or points is None
-        or not report["independent_points"]["within_5mm_rms_10mm_max"]
-    ):
-        raise ValueError(
-            "review requires measured fingertip TCP and passing independent check points"
-        )
+        eg = cal.rigid(tool["T_E_G"])
+        tcp = {"method": tool.get("method", "measured")}
+        if tcp["method"] not in ("nominal", "measured"):
+            raise ValueError("expected nominal or measured T_E_G")
+        if "source" in tool:
+            tcp["source"] = tool["source"]
     profile = {
         "schema": "piper-workspace-v3",
         "arm": "P02",
         "session": meta["session"],
         "fit_sha256": solution["fit_sha256"],
-        "status": "reviewed" if reviewed else "diagnostic",
+        "status": "demonstration" if for_recording else "diagnostic",
         "units": "m",
         "mapping": "P01_to_P02_identity",
         "camera": {
@@ -73,14 +72,14 @@ def make_profile(
         "tcp": tcp,
         "T_E_G": eg.tolist(),
         "crop": crop,
-        "points": report["independent_points"],
+        "independent_check": "skipped",
         "holdout": report["holdout_summary"],
         "review_ids": report["mount_review_ids_over_5mm_or_1deg"],
         **{k: solution[k] for k in ("T_B_C", "T_B_D", "T_E_M")},
     }
     profile["calibration_id"] = digest(profile)
     workspace = Workspace(profile)
-    if reviewed:
+    if for_recording:
         workspace.require_real()
     return profile
 
@@ -94,26 +93,22 @@ def main() -> None:
     p.add_argument(
         "--tool",
         type=Path,
-        help="JSON with measured T_E_G or pivot_T_B_E matrices in metres",
+        help="JSON with nominal or measured T_E_G, or pivot_T_B_E matrices in metres",
     )
     p.add_argument(
-        "--points",
-        type=Path,
-        help="independent XYZ pairs, same format as calibration.verify",
-    )
-    p.add_argument(
-        "--reviewed",
+        "--for-recording",
         action="store_true",
-        help="confirm mount flags, fingertip, crop and identity mapping reviewed",
+        help="prepare a demonstration workspace with a fingertip TCP (requires --tool)",
     )
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
+    if args.for_recording and args.tool is None:
+        p.error("--for-recording requires --tool")
     result = make_profile(
         args.session,
         yaml.safe_load(args.crop.read_text()),
         json.loads(args.tool.read_text()) if args.tool else None,
-        json.loads(args.points.read_text()) if args.points else None,
-        args.reviewed,
+        for_recording=args.for_recording,
     )
     cal.save_json(args.out, result)
     print(

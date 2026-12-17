@@ -94,7 +94,7 @@ class Frame:
     def reference(self):
         if self.profile.get("tcp", {}).get("method") == "diagnostic_E_only":
             return "E"
-        return "G" if self.profile["status"] == "reviewed" else "reference"
+        return "G" if self.profile["status"] in ("demonstration", "reviewed") else "reference"
 
     def validate(self):
         validate_profile(self.profile)

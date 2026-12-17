@@ -114,15 +114,23 @@ python verify.py "$SESSION" --out "$SESSION/verification.json"
 |---|---|
 | `T_B_C` | 彩色相机系到 P02 基座系 |
 | `T_B_D` | 原生深度系到 P02 基座系，等于 `T_B_C × T_C_D` |
-| `T_E_M` | 标定板系到 P02 反馈末端系，只描述本批夹持关系。抓取中心 `T_E_G` 仍需单独标定 |
+| `T_E_M` | 标定板系到 P02 反馈末端系，仅描述本批标定板的夹持关系 |
 
-**三维定位还需独立验收。** 准备至少 9 对不同的检查点，覆盖工作区中心、四角和不同高度。JSON 文件中 `depth_xyz_m` 与 `base_xyz_m` 均为 N×3 数组，每行依次为 x、y、z，单位为米。前者取原生深度坐标，后者用独立测量得到 P02 基座坐标，逐行对应。不要使用待验外参生成参考坐标。
+## 4. 生成示教工作区
+
+当前 P02 原装夹爪使用[标称指尖偏移](../configs/robot/piper_gripper.json)。按 PiPER V1.1.0 手册第 52 页的装配尺寸，抓取中心 G 位于末端 E 局部 +Z 方向 142.5 mm，坐标轴方向保持不变。每帧用 `T_B_E(t) × T_E_G` 得到 G 在基座系的位姿。
+
+首次生成时在项目根目录运行以下命令。已有 `workspace.json` 可以直接录制。重新标定时给新版本指定新的输出文件名。
 
 ~~~bash
-python verify.py "$SESSION" --points "$SESSION/points.json" --out "$SESSION/verification_3d.json"
+cd /home/mecx/songling
+mkdir -p data/runs/v03
+python -m calibration.workspace data/calibration/session_01 \
+  --tool configs/robot/piper_gripper.json --for-recording \
+  --out data/runs/v03/workspace.json
 ~~~
 
-项目初始目标为三维 RMS ≤5 mm、最大误差 ≤10 mm。缺少检查点时报告会标明实测精度待验证。还需复核工作区和工具中心，脚本不会自动发布标定或执行运动。
+生成程序核对拟合批次、留出位姿、相机参数、工具变换及裁剪范围。示教文件的 `status` 为 `demonstration`，原装夹爪的 `tcp.method` 为 `nominal`。不带 `--for-recording` 时只生成诊断配置。每条轨迹保存工作区快照和版本号。
 
 ## 模块与离线测试
 

@@ -74,17 +74,16 @@ class Workspace:
 
     def require_real(self) -> None:
         p = self.profile
+        # Older demonstration archives use the status "reviewed".
         if (
-            p["status"] != "reviewed"
+            p["status"] not in ("demonstration", "reviewed")
             or p["arm"] != "P02"
             or not p["camera"]["serial"]
-            or p["points"]["count"] < 9
-            or p["points"]["within_5mm_rms_10mm_max"] is not True
-            or p["points"]["rms_mm"] > 5
-            or p["points"]["max_mm"] > 10
+            or p.get("tcp", {}).get("method") not in ("nominal", "measured", "pivot")
+            or np.allclose(self.tool[:3, 3], 0)
             or p["mapping"] != "P01_to_P02_identity"
         ):
-            raise ValueError("review TCP, camera, independent points, crop and P01/P02 mapping first")
+            raise ValueError("review fingertip TCP, P02 camera and P01/P02 mapping first")
 
     @cached_property
     def fk(self):

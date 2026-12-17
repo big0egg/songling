@@ -5,6 +5,7 @@ import io
 import json
 import struct
 import threading
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -22,6 +23,8 @@ from lerobot.processor.piper_geometry.calibration import Workspace, digest
 from lerobot.robots.piper.stream import read_log
 from lerobot.scripts.piper_record import PassiveLog, _Archive, run
 from lerobot.scripts.piper_replay import plot
+
+from calibration.workspace import make_profile
 
 pytest.importorskip("can")
 pytest.importorskip("piper_sdk")
@@ -94,8 +97,10 @@ def capture(i):
     )
 
 
-def record(root, n=19, num_points=2048):
-    episode = RawEpisode(root, fixture_workspace(num_points), CONFIG, 0, "A")
+def record(root, n=19, num_points=2048, workspace=None):
+    episode = RawEpisode(
+        root, workspace or fixture_workspace(num_points), CONFIG, 0, "A"
+    )
     try:
         with gzip.open(root / "can.log.gz", "wt") as log:
             log.writelines(fake_log(n))
@@ -111,6 +116,51 @@ def record(root, n=19, num_points=2048):
         )
     finally:
         episode.close()
+
+
+def test_nominal_fingertip_recording_and_export(tmp_path):
+    fixture = fixture_workspace().profile
+    root = Path(__file__).resolve().parents[1]
+    tool = json.loads((root / "configs/robot/piper_gripper.json").read_text())
+    meta = {
+        **fixture["camera"],
+        "serial": "test",
+        "arm": "P02",
+        "session": "test",
+        "board": {},
+        "color": {},
+        "T_C_D": np.eye(4).tolist(),
+    }
+    solution = {
+        "status": "candidate",
+        "fit_sha256": "test",
+        **{k: np.eye(4).tolist() for k in ("T_B_C", "T_B_D", "T_E_M")},
+    }
+    (tmp_path / "candidate.json").write_text(json.dumps(solution))
+    report = {"holdout_summary": {}, "mount_review_ids_over_5mm_or_1deg": []}
+    with (
+        patch("calibration.workspace.cal.load_session", return_value=(meta, [])),
+        patch("calibration.workspace.verify", return_value=report),
+    ):
+        with pytest.raises(ValueError, match="fingertip"):
+            make_profile(tmp_path, fixture["crop"], for_recording=True)
+        with pytest.raises(ValueError, match="review"):
+            Workspace(make_profile(tmp_path, fixture["crop"])).require_real()
+        profile = make_profile(tmp_path, fixture["crop"], tool, for_recording=True)
+    ws = Workspace(profile)
+    assert (
+        profile["status"] == "demonstration" and profile["tcp"]["method"] == "nominal"
+    )
+    assert profile["independent_check"] == "skipped"
+    np.testing.assert_array_equal(ws.tool[:3, 3], [0, 0, 0.1425])
+    raw = tmp_path / "raw"
+    record(raw, n=5, workspace=ws)
+    _, saved, rows = review(raw)
+    assert saved.profile == profile
+    np.testing.assert_allclose(rows[0]["state"][12:15], [0.2, 0, 0.1425], atol=1e-6)
+    manifest = export([raw], tmp_path / "dataset")
+    assert manifest["calibration"] == profile
+    assert [s["length"] for s in manifest["segments"]] == [2, 2]
 
 
 @pytest.mark.parametrize("num_points", [512, 2048])

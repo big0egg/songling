@@ -17,7 +17,7 @@ python -m lerobot.scripts.piper_record --live --diagnostic \
   --root data/runs --layout bench --slots 300
 ```
 
-**正式示教**需要已验收的 `workspace.json`，其中包含两指尖中点和工作区标定。将 `A01` 换成当前桌面布局编号。每次开始录制都会创建一条新轨迹。
+**正式示教**使用 `data/runs/v03/workspace.json`。原装夹爪的两指尖中点 G 沿末端局部 +Z 偏移 142.5 mm，取自装配图标称尺寸。`A01` 是桌面初始布局编号，同一布局可以重复使用。每次开始录制都会创建一条新轨迹。
 
 ```bash
 python -m lerobot.scripts.piper_record --live \
