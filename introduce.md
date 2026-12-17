@@ -97,22 +97,22 @@ python -m lerobot.scripts.piper_replay --task_id 0 --root data --export
 
 [短测配置](configs/train/pick_place.yaml)使用 D 组、2048 点、两层半径 0.04 / 0.14 m。两次速度预测共享权重并参与反传，损失为分段终点误差加 1e-5 倍的速度一致性误差。采样沿用原配置的零随机扩散系数和 10 步求解。
 
-**验证训练链路时可省略 `--full-size`。** 默认 FiLM U-Net 三个阶段的通道数为 `[64, 128, 256]`。加上该参数会切换到参考项目的 `[512, 1024, 2048]`，增加模型参数量和显存需求。数据范围、每帧点数、训练步数和批大小均保持不变。完整宽度的显存和效果尚未实测。
+**默认使用参考项目的完整网络。** FiLM U-Net 三个阶段的通道数为 `[512, 1024, 2048]`，直接运行下方命令即可。`--full-size` 仍可显式指定这一宽度。此前使用 `[64, 128, 256]` 的短测权重只适用于对应的小网络，不能在完整网络上直接续训。
 
-以下三种方式任选一种。在线模式需要先登录 W&B。
+训练和验证默认每批使用 **80 个窗口**。可省略 `--batch-size 80`，也可以用 `--batch-size` 指定其他大小。以下三种方式任选一种。在线模式需要先登录 W&B。
 
 #### 单独训练 J7（关节空间）
 
 ```bash
 python scripts/train_flowdp3.py --task-id 0 --action-key action_joint \
-  --device cuda --steps 20 --batch-size 1 --seed 42 --wandb-mode online
+  --device cuda --steps 20 --batch-size 80 --seed 42 --wandb-mode online
 ```
 
 #### 单独训练 E10（末端空间）
 
 ```bash
 python scripts/train_flowdp3.py --task-id 0 --action-key action_ee \
-  --device cuda --steps 20 --batch-size 1 --seed 42 --wandb-mode online
+  --device cuda --steps 20 --batch-size 80 --seed 42 --wandb-mode online
 ```
 
 #### 依次训练 J7 和 E10
@@ -123,7 +123,7 @@ python scripts/train_flowdp3.py --task-id 0 --action-key action_ee \
 for key in action_joint action_ee
 do
   python scripts/train_flowdp3.py --task-id 0 --action-key "$key" \
-    --device cuda --steps 20 --batch-size 1 --seed 42 --wandb-mode online
+    --device cuda --steps 20 --batch-size 80 --seed 42 --wandb-mode online
 done
 ```
 

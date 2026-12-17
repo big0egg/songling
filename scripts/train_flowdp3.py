@@ -34,7 +34,12 @@ def arguments():
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--steps", type=int, default=20)
-    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument(
+        "--batch-size",
+        type=int,
+        default=80,
+        help="Windows per batch (default: %(default)s)",
+    )
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--val-every", type=int, default=100)
     p.add_argument(

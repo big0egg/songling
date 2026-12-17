@@ -1,5 +1,5 @@
-# Small U-Net for validating the pipeline. Pass --full-size for the reference widths.
-down_dims: [64, 128, 256]
+# Reference FlowDP3 FiLM U-Net widths.
+down_dims: [512, 1024, 2048]
 radius1: 0.04
 radius2: 0.14
 num_points: 2048
