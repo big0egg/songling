@@ -10,12 +10,11 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from uuid import uuid4
 
 import numpy as np
-import yaml
 
 from lerobot.cameras.realsense.rgbd_stream import HostClock, Sampler, frameset
+from lerobot.datasets.piper import DEFAULT_TASKS, RUNS_ROOT, PiperTask, load_task
 from lerobot.datasets.piper.real_recorder import RawEpisode
 from lerobot.processor.piper_geometry.calibration import Workspace
 from lerobot.robots.piper.stream import Decoder
@@ -194,12 +193,15 @@ class Display:
         return key
 
 
-def run(pipe, view: Display, ws: Workspace, config: dict, base: Path, layout: str, limit: int | None) -> None:
+def run(
+    pipe, view: Display, ws: Workspace, config: dict, base: Path, task: PiperTask, limit: int | None
+) -> None:
     from tkinter import simpledialog
 
     mode = "仅诊断" if ws.profile["status"] == "diagnostic" else "正式"
     if ws.profile["status"] == "demonstration" and ws.profile["tcp"]["method"] == "nominal":
         mode = "示教（标称指尖）"
+    mode = f"{task.task_id} · {task.name} · {mode}"
     while True:
         cap = frameset(pipe.wait_for_frames(2000), HostClock.now(), HostClock.now())
         key = view.poll(cap, f"{mode}预览   ·   Space 开始录制")
@@ -208,7 +210,7 @@ def run(pipe, view: Display, ws: Workspace, config: dict, base: Path, layout: st
         if key != "space":
             continue
         clock = HostClock.now()
-        episode = RawEpisode(base / ("episode_" + uuid4().hex), ws, config, clock.offset, layout)
+        episode = RawEpisode.start(base, ws, config, clock.offset, task)
         sampler = Sampler()
         try:
             with PassiveLog(episode.root, config["interface"], clock.offset) as bus:
@@ -267,24 +269,33 @@ def main() -> None:
     p.add_argument(
         "--live", action="store_true", required=True, help="explicit hardware preview and passive capture"
     )
-    p.add_argument("--workspace", type=Path, required=True)
+    p.add_argument("--task_id", type=int, required=True, help="project task ID from configs/tasks.yaml")
+    p.add_argument(
+        "--workspace", type=Path, help="override the default demonstration or diagnostic workspace"
+    )
     p.add_argument(
         "--diagnostic", action="store_true", help="explicit non-training capture with diagnostic calibration"
     )
-    p.add_argument("--config", type=Path, default=Path("configs/task/pick_place_real.yaml"))
-    p.add_argument("--root", type=Path, default=Path("data/recordings/pick_place"))
-    p.add_argument("--layout", required=True)
+    p.add_argument("--config", type=Path, default=DEFAULT_TASKS)
+    p.add_argument("--root", type=Path, default=RUNS_ROOT, help="parent directory of task folders")
     p.add_argument("--slots", type=int, help="stop automatically after this many planned slots")
     args = p.parse_args()
     if args.slots is not None and args.slots < 1:
         p.error("--slots must be positive")
-    ws = Workspace(json.loads(args.workspace.read_text()))
+    try:
+        task, config = load_task(args.task_id, args.config)
+    except (ValueError, OSError) as exc:
+        p.error(str(exc))
+    workspace = args.workspace or RUNS_ROOT / "v03" / (
+        "diagnostic_2048.json" if args.diagnostic else "workspace.json"
+    )
+    ws = Workspace(json.loads(workspace.read_text()))
     if args.diagnostic:
         if ws.profile["status"] != "diagnostic":
             p.error("diagnostic mode requires a diagnostic workspace")
     else:
         ws.require_real()
-    config = yaml.safe_load(args.config.read_text())
+    print(f"task_id={task.task_id} {task.name} | {task.description} | workspace={workspace}", flush=True)
     import tkinter as tk
 
     from calibration.d435i import camera
@@ -297,7 +308,7 @@ def main() -> None:
                 raise ValueError("D435i or stream calibration changed")
             for _ in range(30):
                 pipe.wait_for_frames(2000)
-            run(pipe, Display(window, meta["depth_scale_m"]), ws, config, args.root, args.layout, args.slots)
+            run(pipe, Display(window, meta["depth_scale_m"]), ws, config, args.root, task, args.slots)
     finally:
         window.destroy()
 

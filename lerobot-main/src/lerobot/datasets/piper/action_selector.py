@@ -1,5 +1,6 @@
 """Select one label and matching statistics before LeRobot's policy processor."""
 
+import json
 from pathlib import Path
 
 from torch.utils.data import Dataset
@@ -8,8 +9,31 @@ from lerobot.common.piper import ACTION_NAMES, STATE, STATE_NAMES
 from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.policies.flowdp3 import FlowDP3Config
 
+from .tasks import DATASETS_ROOT, DEFAULT_TASKS, REAL_REPO_ID, load_task
+
 
 class PiperTrainingView(Dataset):
+    @classmethod
+    def from_task_id(
+        cls,
+        task_id: int,
+        config: FlowDP3Config,
+        *,
+        datasets_root: Path = DATASETS_ROOT,
+        tasks_file: Path = DEFAULT_TASKS,
+    ) -> "PiperTrainingView":
+        """Open one exported project task without adding its ID to the model inputs."""
+        task, _ = load_task(task_id, tasks_file)
+        root = datasets_root / task.directory
+        manifest = json.loads((root / "meta/piper.json").read_text())
+        if (manifest.get("task_id"), manifest.get("task_name"), manifest.get("task")) != (
+            task.task_id,
+            task.name,
+            task.description,
+        ):
+            raise ValueError(f"dataset task differs from task configuration in {root}")
+        return cls(root, config, repo_id=REAL_REPO_ID)
+
     def __init__(self, root: Path, config: FlowDP3Config, repo_id: str = "songling/piper_mock"):
         config.validate_features()
         if not (root / "meta/info.json").is_file():

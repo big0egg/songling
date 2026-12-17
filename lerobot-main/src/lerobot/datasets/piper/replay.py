@@ -17,8 +17,9 @@ from .features import CLOCKS, DEPTH, RGB, piper_features
 from .quality import summarize
 from .real_recorder import check_geometry, save_json, write_table
 from .synchronizer import PERIOD, HoldRule, align_actions, sample_feedback
+from .tasks import REAL_REPO_ID, PiperTask
 
-REPO_ID = "songling/piper_v03"
+REPO_ID = REAL_REPO_ID
 INT_FIELDS = (
     "recording_index",
     "original_frame_index",
@@ -54,6 +55,21 @@ def segments(rows: list[dict]):
         yield current
 
 
+def task_episodes(base: Path, task: PiperTask, *, successful_only: bool) -> list[Path]:
+    """Select completed recordings, never a diagnostic subfolder or a partial write."""
+    roots = []
+    for path in sorted((base / task.directory).glob("episode_*/metadata.json")):
+        meta = json.loads(path.read_text())
+        if successful_only and meta["outcome"] != "success":
+            continue
+        if PiperTask.from_recording(meta) != task:
+            raise ValueError(f"recorded task differs from task configuration in {path}")
+        roots.append(path.parent)
+    if not roots:
+        raise ValueError(f"no eligible recordings in {base / task.directory}")
+    return roots
+
+
 def review(root: Path, rule: HoldRule | None = None) -> tuple[dict, Workspace, list[dict]]:
     meta = json.loads((root / "metadata.json").read_text())
     ws = Workspace(json.loads((root / "calibration.json").read_text()))
@@ -67,6 +83,8 @@ def review(root: Path, rule: HoldRule | None = None) -> tuple[dict, Workspace, l
     rows = pq.read_table(root / "frames.parquet").to_pylist()
     if not rows or len(rows) != meta["slots"]:
         raise ValueError("missing raw records")
+    if any(r.get("task_id") != meta.get("task_id") for r in rows):
+        raise ValueError("raw frame task_id mismatch")
     decoder, events = read_log(root / "can.log.gz", meta["offset_ns"])
     feedback = [e for e in events if not e.target]
     for i, r in enumerate(rows):
@@ -135,12 +153,18 @@ def training_frame(root: Path, ws: Workspace, row: dict, index: int, task: str) 
     for k in FLOAT_FIELDS:
         data["aux." + k] = np.array([aux[k] if aux[k] is not None else -1], dtype=np.float32)
     data["task"] = task
+    if "task_id" in row:
+        data["task_id"] = np.array([row["task_id"]], dtype=np.int64)
     return data
 
 
 def export(roots: list[Path], output: Path, rule: HoldRule | None = None, *, synthetic: bool = False) -> dict:
     if output.exists():
         raise FileExistsError(output)
+    tasks = {PiperTask.from_recording(json.loads((root / "metadata.json").read_text())) for root in roots}
+    if len(tasks) != 1:
+        raise ValueError("export one task at a time, with a consistent task_id, name and description")
+    task = tasks.pop()
     manifest = {
         "schema": "piper-v0.3",
         "synthetic": synthetic,
@@ -149,6 +173,8 @@ def export(roots: list[Path], output: Path, rule: HoldRule | None = None, *, syn
         "recordings": [],
         "segments": [],
     }
+    if task is not None:
+        manifest.update(task_id=task.task_id, task_name=task.name, task=task.description)
     dataset = None
     seen = set()
     # Publish by rename only after successful finalization. An interrupted build stays separate.
@@ -182,6 +208,8 @@ def export(roots: list[Path], output: Path, rule: HoldRule | None = None, *, syn
             for part in segments(rows):
                 if dataset is None:
                     features = piper_features(640, 480, ws.geometry.num_points)
+                    if task is not None:
+                        features["task_id"] = {"dtype": "int64", "shape": (1,), "names": None}
                     for fields, dtype in ((INT_FIELDS, "int64"), (FLOAT_FIELDS, "float32")):
                         for key in fields:
                             features["aux." + key] = {"dtype": dtype, "shape": (1,), "names": None}

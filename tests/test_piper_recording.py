@@ -3,6 +3,7 @@
 import gzip
 import io
 import json
+import shutil
 import struct
 import threading
 from pathlib import Path
@@ -14,13 +15,20 @@ from lerobot.cameras.realsense.rgbd_snapshot import mock_snapshot
 from lerobot.cameras.realsense.rgbd_stream import Capture, HostClock, frameset
 from lerobot.common.piper import ACTION_EE, ACTION_JOINT, CLOUD, DISTANCE, STATE
 from lerobot.datasets import LeRobotDataset
-from lerobot.datasets.piper import DEPTH, PiperTrainingView
+from lerobot.datasets.piper import DEPTH, PiperTask, PiperTrainingView, load_task
 from lerobot.datasets.piper.real_recorder import RawEpisode
-from lerobot.datasets.piper.replay import REPO_ID, export, observation, review
+from lerobot.datasets.piper.replay import (
+    REPO_ID,
+    export,
+    observation,
+    review,
+    task_episodes,
+)
 from lerobot.datasets.piper.synchronizer import PERIOD, HoldRule
 from lerobot.policies import FlowDP3Config
 from lerobot.processor.piper_geometry.calibration import Workspace, digest
 from lerobot.robots.piper.stream import read_log
+from lerobot.scripts import piper_record, piper_replay
 from lerobot.scripts.piper_record import PassiveLog, _Archive, run
 from lerobot.scripts.piper_replay import plot
 
@@ -33,8 +41,8 @@ CONFIG = {
     "queue_capacity": 4,
     "max_sync_ms": 10,
     "max_action_delay_ms": 100,
-    "task": "Synthetic V0.3",
 }
+TASK = PiperTask(7, "synthetic", "Synthetic V0.3")
 LINK = {"tx_delta": 0, "rx_dropped": 0, "rx_errors": 0}
 START = 1_000_000_000
 ZERO = bytes(8)
@@ -97,9 +105,9 @@ def capture(i):
     )
 
 
-def record(root, n=19, num_points=2048, workspace=None):
+def record(root, n=19, num_points=2048, workspace=None, task=TASK):
     episode = RawEpisode(
-        root, workspace or fixture_workspace(num_points), CONFIG, 0, "A"
+        root, workspace or fixture_workspace(num_points), CONFIG, 0, task
     )
     try:
         with gzip.open(root / "can.log.gz", "wt") as log:
@@ -118,7 +126,7 @@ def record(root, n=19, num_points=2048, workspace=None):
         episode.close()
 
 
-def test_nominal_fingertip_recording_and_export(tmp_path):
+def test_nominal_fingertip_recording_and_export(tmp_path, monkeypatch):
     fixture = fixture_workspace().profile
     root = Path(__file__).resolve().parents[1]
     tool = json.loads((root / "configs/robot/piper_gripper.json").read_text())
@@ -153,14 +161,94 @@ def test_nominal_fingertip_recording_and_export(tmp_path):
     )
     assert profile["independent_check"] == "skipped"
     np.testing.assert_array_equal(ws.tool[:3, 3], [0, 0, 0.1425])
-    raw = tmp_path / "raw"
-    record(raw, n=5, workspace=ws)
+    monkeypatch.chdir(tmp_path)
+    Path("configs").mkdir()
+    shutil.copyfile(root / "configs/tasks.yaml", "configs/tasks.yaml")
+    Path("data/runs/v03").mkdir(parents=True)
+    Path("data/runs/v03/workspace.json").write_text(json.dumps(profile))
+    task, settings = load_task(1)
+    pipe = Mock()
+    with (
+        patch("sys.argv", ["piper_record", "--live", "--task_id", "1"]),
+        patch.object(piper_record, "_link"),
+        patch("tkinter.Tk"),
+        patch("calibration.d435i.camera") as camera,
+        patch.object(piper_record, "Display"),
+        patch.object(piper_record, "run") as loop,
+    ):
+        camera.return_value.__enter__.return_value = (pipe, ws.camera)
+        piper_record.main()
+        _, _, chosen_ws, config, base, selected, _ = loop.call_args.args
+        assert chosen_ws.profile == profile and selected == task
+        assert base == Path("data/runs") and config == settings
+    raw = base / "task_001_stack_blocks/episode_000001"
+    record(raw, n=5, workspace=ws, task=task)
     _, saved, rows = review(raw)
     assert saved.profile == profile
     np.testing.assert_allclose(rows[0]["state"][12:15], [0.2, 0, 0.1425], atol=1e-6)
-    manifest = export([raw], tmp_path / "dataset")
+    with patch("sys.argv", ["piper_replay", "--task_id", "1", "--export"]):
+        piper_replay.main()
+    dataset = Path("data/datasets/task_001_stack_blocks")
+    manifest = json.loads((dataset / "meta/piper.json").read_text())
+    assert manifest["task_id"] == 1 and manifest["task_name"] == "stack_blocks"
     assert manifest["calibration"] == profile
     assert [s["length"] for s in manifest["segments"]] == [2, 2]
+    view = PiperTrainingView.from_task_id(1, FlowDP3Config())
+    item = view.dataset[0]
+    assert item["task_id"].item() == 1 and item["task_index"].item() == 0
+    assert item["task"] == task.description and "task_id" not in view[0]
+
+
+def test_task_numbering_and_selection(tmp_path):
+    task, _ = load_task(0)
+    assert task.directory == "task_000_pick_place"
+    directory = tmp_path / task.directory
+    (directory / "episode_000004").mkdir(parents=True)
+    ws = fixture_workspace()
+    for expected in ("episode_000005", "episode_000006"):
+        ep = RawEpisode.start(tmp_path, ws, CONFIG, 0, task)
+        ep.close()
+        assert ep.root == directory / expected
+    other, _ = load_task(2)
+    ep = RawEpisode.start(tmp_path, ws, CONFIG, 0, other)
+    ep.close()
+    assert ep.root == tmp_path / "task_002_open_drawer/episode_000001"
+    snapshot = ws.profile | {"status": "diagnostic"}
+    del snapshot["calibration_id"]
+    diag = Workspace(snapshot | {"calibration_id": digest(snapshot)})
+    ep = RawEpisode.start(tmp_path, diag, CONFIG, 0, task)
+    ep.close()
+    assert ep.root == directory / "diagnostic/episode_000001"
+    success = directory / "episode_000007"
+    record(success, n=4, task=task)
+    failed = directory / "episode_000008"
+    failed.mkdir()
+    meta = json.loads((success / "metadata.json").read_text())
+    (failed / "metadata.json").write_text(json.dumps(meta | {"outcome": "failed"}))
+    assert task_episodes(tmp_path, task, successful_only=True) == [success]
+    assert task_episodes(tmp_path, task, successful_only=False) == [success, failed]
+    (failed / "metadata.json").write_text(json.dumps(meta | {"task_id": 2}))
+    with pytest.raises(ValueError, match="one task"):
+        export([success, failed], tmp_path / "mixed", synthetic=True)
+    with pytest.raises(ValueError, match="differs"):
+        task_episodes(tmp_path, task, successful_only=False)
+
+
+def test_invalid_task_before_hardware(tmp_path):
+    with (
+        patch("sys.argv", ["piper_record", "--live", "--task_id", "99"]),
+        patch.object(piper_record, "_link") as link,
+        pytest.raises(SystemExit) as exc,
+    ):
+        piper_record.main()
+    assert exc.value.code == 2
+    link.assert_not_called()
+    with pytest.raises(ValueError, match="invalid task name"):
+        PiperTask(0, "../test", "Not a safe task directory")
+    config = tmp_path / "tasks.yaml"
+    config.write_text("tasks:\n  0: {}\n  0: {}\n")
+    with pytest.raises(ValueError, match="duplicate"):
+        load_task(0, config)
 
 
 @pytest.mark.parametrize("num_points", [512, 2048])
@@ -225,7 +313,7 @@ def test_real_format_roundtrip(tmp_path, num_points):
 def test_queue_full_journal_and_missing_slots(tmp_path):
     root = tmp_path / "overflow"
     episode = RawEpisode(
-        root, fixture_workspace(), CONFIG | {"queue_capacity": 1}, 0, "A"
+        root, fixture_workspace(), CONFIG | {"queue_capacity": 1}, 0, TASK
     )
     started, release = threading.Event(), threading.Event()
     original = episode._store
@@ -256,7 +344,7 @@ def test_queue_full_journal_and_missing_slots(tmp_path):
 
 def test_write_failure_has_no_commit_marker(tmp_path):
     root = tmp_path / "disk"
-    episode = RawEpisode(root, fixture_workspace(), CONFIG, 0, "A")
+    episode = RawEpisode(root, fixture_workspace(), CONFIG, 0, TASK)
     with patch("lerobot.datasets.piper.real_recorder.cv2.imwrite", return_value=False):
         episode.submit(START, capture(0), [])
         with pytest.raises(OSError):
@@ -266,7 +354,7 @@ def test_write_failure_has_no_commit_marker(tmp_path):
         and not (root / "metadata.json").exists()
     )
     with pytest.raises(FileExistsError):
-        RawEpisode(root, fixture_workspace(), CONFIG, 0, "A")
+        RawEpisode(root, fixture_workspace(), CONFIG, 0, TASK)
 
 
 def test_no_link_changes(tmp_path):
@@ -365,13 +453,16 @@ def test_operator_loop_no_hardware(tmp_path):
             fixture_workspace(),
             CONFIG | {"interface": "can0"},
             tmp_path,
-            "A",
+            TASK,
             2,
         )
-    (root,) = tmp_path.glob("episode_*")
+    root = tmp_path / "task_007_synthetic/episode_000001"
     meta, _, rows = review(root)
     assert len(rows) == 2 and meta["outcome"] == "success"
     assert all(row["trainable"] for row in rows)
+    assert meta["task_id"] == 7 and meta["task_name"] == "synthetic"
+    assert meta["config"]["task"] == TASK.description
+    assert all(row["task_id"] == 7 for row in rows)
 
 
 def test_full_receiver_mock(tmp_path):

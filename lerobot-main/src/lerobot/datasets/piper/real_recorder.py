@@ -18,6 +18,7 @@ from lerobot.robots.piper.stream import Cycle, read_log
 
 from .quality import summarize
 from .synchronizer import PERIOD, align_actions, sample_feedback
+from .tasks import PiperTask
 
 
 def save_json(path: Path, value: dict) -> None:
@@ -47,25 +48,37 @@ def check_geometry(xyz: np.ndarray, vectors: np.ndarray, state: np.ndarray, num_
 
 
 class RawEpisode:
-    def __init__(self, root: Path, workspace: Workspace, config: dict, clock_offset_ns: int, layout: str):
+    @classmethod
+    def start(
+        cls, base: Path, workspace: Workspace, config: dict, clock_offset_ns: int, task: PiperTask
+    ) -> "RawEpisode":
+        directory = base / task.directory
+        if workspace.profile["status"] == "diagnostic":
+            directory /= "diagnostic"
+        numbers = (p.name.removeprefix("episode_") for p in directory.glob("episode_*"))
+        number = max((int(n) for n in numbers if n.isdecimal()), default=0) + 1
+        # The constructor creates the directory exclusively, including after a restart.
+        return cls(directory / f"episode_{number:06d}", workspace, config, clock_offset_ns, task)
+
+    def __init__(self, root: Path, workspace: Workspace, config: dict, clock_offset_ns: int, task: PiperTask):
         if (
             config["fps"] != 10
             or not 1 <= config["queue_capacity"] <= 128
-            or not layout.strip()
             or not 0 < config["max_sync_ms"] <= 10
             or not 0 < config["max_action_delay_ms"] <= 100
         ):
             raise ValueError("invalid recorder settings")
         root.mkdir(parents=True, exist_ok=False)
-        self.root, self.workspace, self.config = root, workspace, config
+        self.root, self.workspace, self.config = root, workspace, config | {"task": task.description}
         for folder in ("rgb", "depth", "point_cloud", "vector_distance"):
             (root / folder).mkdir()
         save_json(root / "calibration.json", workspace.profile)
         self.meta = {
             "schema": "piper-raw-v3",
             "episode_id": root.name,
-            "layout": layout,
-            "config": config,
+            "task_id": task.task_id,
+            "task_name": task.name,
+            "config": self.config,
             "calibration_id": workspace.profile["calibration_id"],
             "offset_ns": clock_offset_ns,
             "clock": "monotonic_ns = source_wall_ns + offset_ns",
@@ -92,6 +105,7 @@ class RawEpisode:
             raise ValueError("expected one submission for every slot")
         row = {
             "episode_id": self.root.name,
+            "task_id": self.meta["task_id"],
             "frame_index": len(self.rows),
             "planned_ns": planned_ns,
             "frame_timestamp_ns": planned_ns,

@@ -8,9 +8,10 @@ import numpy as np
 from PIL import Image
 
 from lerobot.common.piper import CLOUD, DISTANCE, STATE
+from lerobot.datasets.piper import DATASETS_ROOT, DEFAULT_TASKS, RUNS_ROOT, load_task
 from lerobot.datasets.piper.quality import can_report, stats, summarize
 from lerobot.datasets.piper.real_recorder import check_geometry
-from lerobot.datasets.piper.replay import export, observation, review
+from lerobot.datasets.piper.replay import export, observation, review, task_episodes
 from lerobot.datasets.piper.synchronizer import HoldRule, sample_feedback
 from lerobot.processor.piper_geometry.calibration import Workspace
 from lerobot.robots.piper.stream import read_log
@@ -74,12 +75,27 @@ def main() -> None:
     mode.add_argument("--log", type=Path)
     mode.add_argument("--session", type=Path)
     mode.add_argument("--episodes", nargs="+", type=Path)
+    mode.add_argument("--task_id", type=int, help="read completed recordings for one project task")
+    p.add_argument("--config", type=Path, default=DEFAULT_TASKS)
+    p.add_argument("--root", type=Path, default=RUNS_ROOT, help="parent directory of task folders")
     p.add_argument("--workspace", type=Path)
-    p.add_argument("--export", type=Path)
+    p.add_argument(
+        "--export", nargs="?", const=True, type=Path, help="write a new dataset, default data/datasets/task_*"
+    )
     p.add_argument("--hold-rule", type=Path, help="JSON with independently validated limits and evidence")
     p.add_argument("--plot", type=Path, help="PNG of a raw observation in three projections")
     p.add_argument("--frame", type=int, default=0)
     args = p.parse_args()
+    if args.task_id is not None:
+        try:
+            task, _ = load_task(args.task_id, args.config)
+            args.episodes = task_episodes(args.root, task, successful_only=bool(args.export))
+        except (ValueError, OSError) as exc:
+            p.error(str(exc))
+        if args.export is True:
+            args.export = DATASETS_ROOT / task.directory
+    elif args.export is True:
+        p.error("supply --task_id or an explicit destination after --export")
     if (args.export or args.hold_rule or args.plot) and not args.episodes:
         p.error("export, repair and plot require raw episodes")
     if args.log:
@@ -95,7 +111,12 @@ def main() -> None:
             if args.plot:
                 p.error("use --plot separately from --export")
             manifest = export(args.episodes, args.export, rule)
-            result = {"version": manifest["version"], "segments": manifest["segments"]}
+            result = {
+                "task_id": manifest.get("task_id"),
+                "dataset": str(args.export),
+                "version": manifest["version"],
+                "segments": manifest["segments"],
+            }
         else:
             if args.plot and len(args.episodes) != 1:
                 p.error("plot one episode at a time")
@@ -110,6 +131,8 @@ def main() -> None:
                 if args.plot and not (0 <= args.frame < len(rows) and rows[args.frame]["observation_valid"]):
                     p.error("requested frame is missing or rejected")
                 result[str(root)] = summarize(rows) | {
+                    "task_id": meta.get("task_id"),
+                    "task": meta["config"]["task"],
                     "outcome": meta["outcome"],
                     "status": ws.profile["status"],
                 }

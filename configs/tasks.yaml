@@ -1,0 +1,18 @@
+# Keep IDs stable across exports. Names form part of the directory path.
+tasks:
+  0:
+    name: pick_place
+    description: "Pick up the block and place it in the box"
+  1:
+    name: stack_blocks
+    description: "Stack one block on another"
+  2:
+    name: open_drawer
+    description: "Open the drawer"
+
+recording:
+  fps: 10
+  interface: can0
+  queue_capacity: 8
+  max_sync_ms: 10
+  max_action_delay_ms: 100
