@@ -27,7 +27,7 @@ def check_backend(backend: str) -> None:
         f"torch={torch.__version__} cuda={torch.version.cuda} hip={torch.version.hip} device={device}"
     )
     torch.manual_seed(7)
-    config = FlowDP3Config(device=str(device))
+    config = FlowDP3Config(device=str(device), down_dims=(16, 32, 64))
     encoder = get_policy_class(config.type)(config).to(device)
     conv = nn.Conv1d(16, 8, 3).to(device)
     opt = torch.optim.AdamW(
@@ -42,7 +42,7 @@ def check_backend(backend: str) -> None:
     (result.square().mean()).backward()
     if not all(
         p.grad is not None and torch.isfinite(p.grad).all()
-        for p in encoder.parameters()
+        for p in (*encoder.cloud_encoder.parameters(), *encoder.state_encoder.parameters())
     ):
         raise RuntimeError("invalid encoder gradients")
     old = conv.weight.detach().clone()

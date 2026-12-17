@@ -61,7 +61,7 @@ python -m lerobot.scripts.piper_replay --episodes data/runs/task_000_pick_place/
 
 ## 2. 训练
 
-**当前已接通数据读取和观测编码，完整训练入口尚未实现。** 计划在 AMD 训练机上使用同一份 LeRobot 数据集分别训练两套 FlowDP3 策略。
+**离线训练入口为 [scripts/train_flowdp3.py](scripts/train_flowdp3.py)。** 在训练机仓库根目录操作。两个动作空间使用同一份导出数据，各自训练和保存。
 
 | 策略 | 训练标签 | 每步预测内容 |
 |---|---|---|
@@ -72,9 +72,77 @@ python -m lerobot.scripts.piper_replay --episodes data/runs/task_000_pick_place/
 
 每个任务按完整示教轨迹划分训练集、验证集。同一条示教切出的片段放在同一组。每次输入最近两帧 `observation.state` 和 `observation.pointcloud_distance`，监督窗口为 16 步。每组只选对应的动作列，归一化统计只用训练集计算。
 
+### 训练机准备与数据导出
+
+本机已在项目内建立独立的 Python 3.12 环境。先从仓库根目录激活并核验后端。ROCm 构建在 PyTorch 中使用 `cuda` 设备名。
+
+```bash
+source .venv-rocm/bin/activate
+export HF_HOME="$PWD/outputs/hf-cache" HF_HUB_OFFLINE=1
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+python scripts/check_backend.py --backend rocm
+```
+
+**同一批示教只需导出一次，J7 和 E10 共用导出结果。** 下面的命令从 `data/task_000_pick_place/` 读取任务 0 的成功示教，转换为训练入口使用的 LeRobot v3 数据集，保存在 `data/datasets/task_000_pick_place/`。这里的 `--root data` 指原始任务目录的上一级。
+
+导出时会回放 CAN 日志，核验标定、深度图和点云，生成 `action_joint` 和 `action_ee` 两列动作标签，并在缺失动作处切分连续片段。默认版本为 `v1_observed`。原始录制保持不变。若本批数据已有 `data/datasets/task_000_pick_place/meta/piper.json`，直接跳到训练，重复导出到已有目录会报错。
+
+```bash
+python -m lerobot.scripts.piper_replay --task_id 0 --root data --export
+```
+
+追加示教后，使用新的导出目录，例如 `--export data/datasets_v2/task_000_pick_place`，训练时传 `--datasets-root data/datasets_v2`。默认留出 `episode_000002`，可用 `--val-recordings episode_000002 episode_000005` 显式选择。每侧至少需要一个连续 16 帧窗口。当前两条示教导出 755 帧，7 个片段，训练和验证分别有 436、264 个完整窗口。
+
+### 短训练与可视化
+
+[短测配置](configs/train/pick_place.yaml)使用 D 组、2048 点、两层半径 0.04 / 0.14 m。两次速度预测共享权重并参与反传，损失为分段终点误差加 1e-5 倍的速度一致性误差。采样沿用原配置的零随机扩散系数和 10 步求解。
+
+**验证训练链路时可省略 `--full-size`。** 默认 FiLM U-Net 三个阶段的通道数为 `[64, 128, 256]`。加上该参数会切换到参考项目的 `[512, 1024, 2048]`，增加模型参数量和显存需求。数据范围、每帧点数、训练步数和批大小均保持不变。完整宽度的显存和效果尚未实测。
+
+以下三种方式任选一种。在线模式需要先登录 W&B。
+
+#### 单独训练 J7（关节空间）
+
+```bash
+python scripts/train_flowdp3.py --task-id 0 --action-key action_joint \
+  --device cuda --steps 20 --batch-size 1 --seed 42 --wandb-mode online
+```
+
+#### 单独训练 E10（末端空间）
+
+```bash
+python scripts/train_flowdp3.py --task-id 0 --action-key action_ee \
+  --device cuda --steps 20 --batch-size 1 --seed 42 --wandb-mode online
+```
+
+#### 依次训练 J7 和 E10
+
+下面的循环先运行 J7，再运行 E10。每个模型各训练 20 步，分别保存权重并创建独立的 W&B 运行记录。
+
+```bash
+for key in action_joint action_ee
+do
+  python scripts/train_flowdp3.py --task-id 0 --action-key "$key" \
+    --device cuda --steps 20 --batch-size 1 --seed 42 --wandb-mode online
+done
+```
+
+### W&B、输出目录与断点恢复
+
+需要代理时将 `WANDB_HTTP_PROXY`、`WANDB_HTTPS_PROXY` 分别设为训练终端使用的 HTTP、HTTPS 代理。项目名为 `songling-flowdp3`，记录配置、训练指标、验证误差和动作对照图。原始文件和模型保留在本地。省略模式时默认 `offline`，完全关闭 W&B 用 `--wandb-mode disabled`。CPU 调试可用 `--device cpu --val-windows 8`，默认评估所有验证窗口。
+
+每次自动生成独立的 `outputs/` 子目录。`metrics.jsonl` 保存逐步指标，`validation-*.png` 显示预测与目标。`best_ema/` 按同一动作空间的验证集 8 步归一化 MSE 选择，包含权重、配置和处理器。`latest.pt` 在验证、保存间隔和结束时更新，包含普通权重、EMA、优化器、统计量和随机状态。续训时保持总步数、模型、数据划分和日志模式一致。
+
+```bash
+# 在一个尚未使用的目录测试中断和恢复
+python scripts/train_flowdp3.py --steps 3 --stop-after 2 --output outputs/resume-demo --val-windows 4 --wandb-mode disabled
+python scripts/train_flowdp3.py --steps 3 --resume --output outputs/resume-demo --val-windows 4 --wandb-mode disabled
+python scripts/eval_flowdp3.py outputs/resume-demo/latest.pt --device cuda
+```
+
 ## 3. 推理
 
-**当前动作采样和真机执行尚未接通。** 计划在笔记本上加载所选策略的权重、预处理配置和归一化统计，沿用录制时的标定与点云处理流程。
+**已接通离线动作采样与评估。** 短测权重只用于核验训练链路。以下为未来部署流程，当前训练和评估脚本不会连接机械臂。
 
 1. 每 100 ms 更新一次 P02 状态和矢量点云，保留最近两帧。
 2. 从模型输出的 16 步中取 `[1:9]`，得到从当前时刻开始的 8 步动作。J7 输出关节目标，E10 输出抓取中心目标。

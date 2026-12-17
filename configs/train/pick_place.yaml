@@ -1,0 +1,15 @@
+# Small U-Net for validating the pipeline. Pass --full-size for the reference widths.
+down_dims: [64, 128, 256]
+radius1: 0.04
+radius2: 0.14
+num_points: 2048
+n_obs_steps: 2
+horizon: 16
+n_action_steps: 8
+fm_eps: 0.01
+fm_time_scale: 100
+delta: 0.01
+num_segments: 2
+alpha: 0.00001
+num_inference_steps: 10
+push_to_hub: false

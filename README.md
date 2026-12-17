@@ -1,6 +1,14 @@
 # Songling · PiPER × LeRobot × FlowDP3 环境配置
 
-本文只介绍 Conda 环境、依赖安装与环境检查。模拟录制、数据回读、动作视图和项目测试见 [introduce.md](introduce.md)。现有笔记本已完成安装，可直接跳到[激活与环境验收](#check)。
+录制和回读见 [introduce.md](introduce.md)。已配置训练机的短训练、W&B 和断点恢复见[训练说明](introduce.md#2-训练)。现有笔记本可直接跳到[激活与环境验收](#check)。
+
+**本机已验证的训练环境**　Ubuntu 22.04、RX 7700 XT、Python 3.12、PyTorch 2.9.1+rocm6.4、torchvision 0.24.1+rocm6.4，项目内环境为 `.venv-rocm`。如需重建，在独立 Python 3.12 环境安装上述后端及配套 Triton 后，使用以下命令。回放和导出需要 PiPER SDK 和 python-can，无需连接硬件。
+
+```bash
+uv pip install --python .venv-rocm/bin/python -r environments/requirements-flowdp3.txt -e './lerobot-main[dataset,hardware]' 'torch==2.9.1+rocm6.4' 'torchvision==0.24.1+rocm6.4'
+```
+
+下表中的 Ubuntu 24.04 / ROCm 7.1.1 方案仍为备选配置。
 
 ## 1. 选择环境
 

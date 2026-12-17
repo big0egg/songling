@@ -194,7 +194,7 @@ def test_windows_do_not_cross_episodes(episodes, label, dim):
 
 @pytest.mark.parametrize("variant", ["A", "B", "C", "D"])
 def test_encoder_contracts(episodes, variant):
-    cfg = FlowDP3Config(ablation=variant)
+    cfg = FlowDP3Config(ablation=variant, down_dims=(16, 32, 64))
     view = PiperTrainingView(episodes, cfg)
     batch = next(iter(DataLoader(view, batch_size=2)))
     policy = get_policy_class(cfg.type)(cfg).eval()
@@ -210,6 +210,6 @@ def test_encoder_contracts(episodes, variant):
     )
     with pytest.raises(ValueError, match="action"):
         policy.validate_batch(inputs | {"action": torch.zeros(2, 16, 10)})
-    for call in (policy, policy.select_action, policy.predict_action_chunk):
-        with pytest.raises(NotImplementedError):
-            call(inputs)
+    loss, _ = policy(inputs)
+    assert torch.isfinite(loss)
+    assert policy.predict_action_chunk(inputs).shape == (2, 8, 7)

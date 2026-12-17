@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import torch
+from torch import Tensor
 from torch.utils.data import Dataset
 
 from lerobot.common.piper import ACTION_NAMES, STATE, STATE_NAMES
@@ -86,3 +88,61 @@ class PiperTrainingView(Dataset):
             for dest, src in self.names.items()
             for suffix in ("", "_is_pad")
         }
+
+    def split_windows(self, val_recordings: set[str]) -> tuple["PiperWindows", "PiperWindows"]:
+        """Keep all segments of each original recording on the same side of the split."""
+        manifest = json.loads((self.dataset.root / "meta/piper.json").read_text())
+        names = [r["episode_id"] for r in manifest["recordings"]]
+        if manifest["version"] != "v1_observed" or manifest["synthetic"]:
+            raise ValueError("expected observed real demonstrations")
+        if not val_recordings or not val_recordings < set(names):
+            raise ValueError(f"select a nonempty validation subset of {names}")
+        # Project only numeric columns before any image decoding or temporal slicing.
+        keys = [*self.names.values(), "episode_index", "aux.recording_index", "aux.original_frame_index"]
+        raw = self.dataset.hf_dataset.select_columns(keys).with_format("torch")[:]
+        data = {dest: raw[src].float() for dest, src in self.names.items()}
+        starts = ([], [])
+        offset = 0
+        for episode, part in enumerate(manifest["segments"]):
+            recording = part["recording_index"]
+            n = part["length"]
+            rows = slice(offset, offset + n)
+            if (
+                not (raw["episode_index"][rows] == episode).all()
+                or not (raw["aux.recording_index"][rows] == recording).all()
+                or not torch.equal(
+                    raw["aux.original_frame_index"][rows].flatten(),
+                    torch.arange(part["first"], part["first"] + n),
+                )
+            ):
+                raise ValueError("segment metadata differs from exported frame order")
+            starts[int(names[recording] in val_recordings)].extend(range(offset, offset + n - 15))
+            offset += n
+        if offset != len(self) or not all(starts):
+            raise ValueError("expected complete 16-frame windows in both splits")
+        return PiperWindows(data, starts[0]), PiperWindows(data, starts[1])
+
+
+class PiperWindows(Dataset):
+    """No padding. Each window starts at observation t-1 and ends at action t+14."""
+
+    def __init__(self, data: dict[str, Tensor], starts: list[int]):
+        self.data = data
+        self.starts = starts
+
+    def fit_stats(self) -> dict[str, dict[str, Tensor]]:
+        stats = {}
+        for key, width in ((STATE, 2), ("action", 16)):
+            rows = (torch.tensor(self.starts)[:, None] + torch.arange(width)).unique()
+            values = self.data[key][rows]
+            stats[key] = {"mean": values.mean(0), "std": values.std(0, correction=0).clamp_min(1e-6)}
+        return stats
+
+    def __len__(self) -> int:
+        return len(self.starts)
+
+    def __getitem__(self, index: int) -> dict[str, Tensor]:
+        start = self.starts[index]
+        return {
+            key: values[start : start + (16 if key == "action" else 2)] for key, values in self.data.items()
+        } | {"action_is_pad": torch.zeros(16, dtype=torch.bool)}

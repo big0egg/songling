@@ -1,4 +1,4 @@
-"""Encoder-only milestone. Never fabricate a training loss or a robot command."""
+"""FlowDP3 for PiPER. Inputs and outputs use the LeRobot processor's normalized space."""
 
 import torch
 from torch import Tensor, nn
@@ -6,7 +6,9 @@ from torch import Tensor, nn
 from lerobot.common.piper import CLOUD, STATE
 from lerobot.policies.pretrained import PreTrainedPolicy
 
+from .conditional_unet1d import ConditionalUnet1D
 from .configuration_flowdp3 import FlowDP3Config
+from .consistency import consistency_loss, sample_actions
 from .vision.ee_relation_pointnetpp_encoder import EERelationPointNetPPEncoder
 from .vision.pointnetpp_encoder import PointNetPPEncoder
 
@@ -29,6 +31,8 @@ class FlowDP3Policy(PreTrainedPolicy):
                 *radii, input_representation=representation, debug_checks=True
             )
         self.state_encoder = nn.Sequential(nn.Linear(23, 64), nn.ReLU(), nn.Linear(64, 64))
+        self.model = ConditionalUnet1D(config.action_dim, config.down_dims)
+        self.reset()
 
     def validate_batch(self, batch: dict[str, Tensor], *, require_action: bool = True) -> None:
         cfg = self.config
@@ -62,16 +66,31 @@ class FlowDP3Policy(PreTrainedPolicy):
         return torch.cat((points, state), dim=-1).reshape(batch[STATE].shape[0], -1)
 
     def reset(self) -> None:
-        """The v0.1 encoder is stateless. The caller passes both observation frames."""
+        self._previous: dict[str, Tensor] = {}
 
     def get_optim_params(self):
-        raise NotImplementedError("FlowDP3 training is not available in v0.1")
+        return self.parameters()
 
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict | None]:
-        raise NotImplementedError("Flow matching and its loss are not implemented in v0.1")
+        self.validate_batch(batch)
+        return consistency_loss(
+            self.model, self.config, self.encode_observation(batch), batch["action"], batch["action_is_pad"]
+        )
 
-    def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs) -> Tensor:
-        raise NotImplementedError("No action sampler is available in v0.1")
+    @torch.no_grad()
+    def predict_action_chunk(
+        self, batch: dict[str, Tensor], *, noise: Tensor | None = None, **kwargs
+    ) -> Tensor:
+        actions = sample_actions(self.model, self.config, self.encode_observation(batch), noise)
+        start = self.config.n_obs_steps - 1
+        return actions[:, start : start + self.config.n_action_steps]
 
+    @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs) -> Tensor:
-        raise NotImplementedError("Action selection is disabled in v0.1")
+        """Replan every step. Duplicate the first frame only at the start of a rollout."""
+        if batch[STATE].ndim == 2:
+            current = {key: batch[key] for key in self.config.input_features}
+            batch = {k: torch.stack((self._previous.get(k, v), v), dim=1) for k, v in current.items()}
+        action = self.predict_action_chunk(batch, **kwargs)[:, 0]
+        self._previous = {k: batch[k][:, -1].clone() for k in self.config.input_features}
+        return action

@@ -1,0 +1,6 @@
+-r requirements-v01.txt
+piper-sdk==0.7.0a1
+python-can==4.6.1
+wrapt==1.17.3
+wandb==0.22.3
+matplotlib>=3.9,<4

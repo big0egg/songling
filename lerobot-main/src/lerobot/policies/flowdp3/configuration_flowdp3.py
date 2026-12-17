@@ -14,6 +14,7 @@ from lerobot.common.piper import (
     check_point_count,
 )
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
+from lerobot.optim import AdamWConfig
 
 
 @PreTrainedConfig.register_subclass("flowdp3")
@@ -27,6 +28,13 @@ class FlowDP3Config(PreTrainedConfig):
     n_action_steps: int = 8
     radius1: float = 0.04
     radius2: float = 0.10
+    down_dims: tuple[int, ...] = (512, 1024, 2048)
+    fm_eps: float = 0.01
+    fm_time_scale: float = 100.0
+    num_segments: int = 2
+    delta: float = 0.01
+    alpha: float = 1e-5
+    num_inference_steps: int = 10
     device: str | None = "cpu"
     push_to_hub: bool = False
     normalization_mapping: dict[str, NormalizationMode] = field(
@@ -39,6 +47,19 @@ class FlowDP3Config(PreTrainedConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if len(self.down_dims) != 3 or any(d <= 0 or d % 8 for d in self.down_dims):
+            raise ValueError("expected three positive U-Net widths divisible by eight")
+        if not (
+            0 < self.fm_eps < 1
+            and 0 < self.delta < 1
+            and self.num_segments >= 1
+            and self.num_inference_steps >= 1
+            and self.fm_time_scale > 0
+            and self.alpha >= 0
+            and isfinite(self.fm_time_scale)
+            and isfinite(self.alpha)
+        ):
+            raise ValueError("invalid flow parameters")
         if self.ablation not in ("A", "B", "C", "D") or self.action_key not in ACTION_NAMES:
             raise ValueError("expected ablation A/B/C/D and action_joint or action_ee")
         if (self.n_obs_steps, self.horizon, self.n_action_steps) != (2, 16, 8):
@@ -93,8 +114,8 @@ class FlowDP3Config(PreTrainedConfig):
     def reward_delta_indices(self) -> None:
         return None
 
-    def get_optimizer_preset(self):
-        raise NotImplementedError("FlowDP3 v0.1 provides an observation encoder only. Training is disabled.")
+    def get_optimizer_preset(self) -> AdamWConfig:
+        return AdamWConfig(lr=1e-4, betas=(0.95, 0.999), weight_decay=1e-6)
 
     def get_scheduler_preset(self) -> None:
         return None

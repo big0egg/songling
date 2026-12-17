@@ -406,6 +406,10 @@ def _prepare_array_for_stats(array: np.ndarray, axis: int | tuple[int, ...] | No
         reshaped = array
         if array.ndim == 1:
             reshaped = array.reshape(-1, 1)
+        elif array.ndim > 2:
+            # Match RunningQuantileStats.update even for one-frame point clouds.
+            # Aggregate channels across points, keeping the frame count for weighting.
+            reshaped = array.reshape(-1, array.shape[-1])
         return reshaped, array.shape[0]
 
     if axis == (1,):  # Feature-wise statistics
