@@ -32,6 +32,7 @@ class PiperObserver(Robot):
         self.config = config
         self._resources = None
         self.sample = None
+        self.gpu_geometry = None
         self.root = config.output / datetime.now().strftime("shadow_%Y%m%d_%H%M%S_%f")
         self._pending = Queue(maxsize=1)
         self._stop = threading.Event()
@@ -123,7 +124,9 @@ class PiperObserver(Robot):
                 capture = frameset(frames, clock, HostClock.now())
                 feedback = self.bus.snapshot()
                 for planned, item in sampler.push(capture):
-                    obs = build_observation(planned, item, feedback, self.workspace, self.tolerance_ms)
+                    obs = build_observation(
+                        planned, item, feedback, self.workspace, self.tolerance_ms, self.gpu_geometry
+                    )
                     # Pair at acquisition cadence, before dropping pending inference jobs.
                     self._publish((previous, obs))
                     previous = obs if obs.state is not None else None

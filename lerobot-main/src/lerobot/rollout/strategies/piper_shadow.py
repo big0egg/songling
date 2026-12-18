@@ -26,6 +26,28 @@ from .piper_metrics import ShadowLog
 logger = logging.getLogger(__name__)
 
 
+def prepare_acceleration(robot, policy, cfg: PiperShadowStrategyConfig) -> None:
+    """Warm up optional CUDA resources before the camera/CAN reader thread starts."""
+    if cfg.gpu_geometry:
+        try:
+            from lerobot.processor.piper_geometry.cuda_geometry import CudaGeometry
+
+            robot.gpu_geometry = CudaGeometry(robot.workspace.geometry)
+        except (ImportError, RuntimeError, TypeError, ValueError, OSError, AttributeError) as exc:
+            logger.warning("CUDA point cloud unavailable, using CPU: %s", exc)
+    if cfg.cuda_graphs:
+        try:
+            with torch.backends.cudnn.flags(enabled=cfg.use_cudnn, allow_tf32=False):
+                policy.enable_inference_graph()
+        except (RuntimeError, ValueError) as exc:
+            logger.warning("Graph capture unavailable, using eager inference: %s", exc)
+    logger.info(
+        "Shadow GPU geometry=%s, CUDA graphs=%s",
+        robot.gpu_geometry is not None,
+        policy.inference_graph is not None,
+    )
+
+
 def _validate_statistics(folder: Path) -> None:
     """Require matching, finite training statistics even when there is no local dataset."""
     loaded = []
@@ -127,7 +149,7 @@ class PiperShadowStrategy(RolloutStrategy):
             or tuple(ctx.data.dataset_features["observation.state"]["names"]) != STATE_NAMES
         ):
             raise ValueError("PiPER column order mismatch")
-        self.log = ShadowLog(robot, ctx.runtime.cfg)
+        self.log = ShadowLog(robot, ctx.runtime.cfg, cuda_graphs=policy.inference_graph is not None)
         if self.config.visualize:
             from .piper_preview import ShadowPreview
 
@@ -228,6 +250,7 @@ class PiperShadowStrategy(RolloutStrategy):
         try:
             try:
                 ctx.policy.policy.inference_events = None
+                ctx.policy.policy.inference_graph = None
                 if self._engine is not None:
                     self._engine.stop()
             finally:

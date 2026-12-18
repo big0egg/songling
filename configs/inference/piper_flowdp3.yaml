@@ -11,6 +11,8 @@ strategy:
   visualize: true
   warmup: 5
   use_cudnn: false
+  gpu_geometry: true
+  cuda_graphs: true
 inference:
   type: sync
 device: cuda

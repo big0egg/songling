@@ -48,6 +48,7 @@ def summarize(rows: list[dict], overwritten: int) -> dict:
         "missing_slots": gaps,
         "overwritten": overwritten,
         "measured": len(measured),
+        "geometry_backends": dict(Counter(r.get("geometry_backend", "cpu") for r in measured)),
         "span_s": seconds,
         "prediction_hz": hz,
         "on_time_hz": counts["valid"] / (seconds + 0.1),
@@ -61,7 +62,7 @@ def _save(path: Path, data: dict) -> None:
 
 
 class ShadowLog:
-    def __init__(self, robot, cfg):
+    def __init__(self, robot, cfg, *, cuda_graphs: bool):
         self.root = robot.root
         self.started = None
         self.count = 0
@@ -77,6 +78,8 @@ class ShadowLog:
                 "torch": str(torch.__version__),
                 "visualize": cfg.strategy.visualize,
                 "use_cudnn": cfg.strategy.use_cudnn,
+                "gpu_geometry": robot.gpu_geometry is not None,
+                "cuda_graphs": cuda_graphs,
                 "fps": cfg.fps,
                 "warmup": cfg.strategy.warmup,
                 "policy": cfg.policy.type,

@@ -698,6 +698,10 @@ def build_rollout_context(
         _attach_planner(cfg, inference_strategy, robot_wrapper, preprocessor, policy_config)
 
         # Keep hardware closed while loading resources that may block robot control threads.
+        if shadow:
+            from .strategies.piper_shadow import prepare_acceleration
+
+            prepare_acceleration(robot, policy, cfg.strategy)
         hardware = _connect_rollout_hardware(robot_wrapper, teleop)
 
         logger.info("Rollout context assembled successfully")

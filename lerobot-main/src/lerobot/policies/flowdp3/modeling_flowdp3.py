@@ -1,5 +1,7 @@
 """FlowDP3 for PiPER. Inputs and outputs use the LeRobot processor's normalized space."""
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch import Tensor, nn
 
@@ -11,6 +13,9 @@ from .configuration_flowdp3 import FlowDP3Config
 from .consistency import consistency_loss, sample_actions
 from .vision.ee_relation_pointnetpp_encoder import EERelationPointNetPPEncoder
 from .vision.pointnetpp_encoder import PointNetPPEncoder
+
+if TYPE_CHECKING:
+    from .cuda_graph import FlowDP3Graph
 
 
 class FlowDP3Policy(PreTrainedPolicy):
@@ -33,6 +38,7 @@ class FlowDP3Policy(PreTrainedPolicy):
         self.state_encoder = nn.Sequential(nn.Linear(23, 64), nn.ReLU(), nn.Linear(64, 64))
         self.model = ConditionalUnet1D(config.action_dim, config.down_dims)
         self.inference_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+        self.inference_graph: FlowDP3Graph | None = None
         self.reset()
 
     def validate_batch(self, batch: dict[str, Tensor], *, require_action: bool = True) -> None:
@@ -62,6 +68,9 @@ class FlowDP3Policy(PreTrainedPolicy):
     def encode_observation(self, batch: dict[str, Tensor]) -> Tensor:
         """Return concatenated point and state embeddings in chronological order."""
         self.validate_batch(batch, require_action=False)
+        return self._encode_observation(batch)
+
+    def _encode_observation(self, batch: dict[str, Tensor]) -> Tensor:
         points = self.cloud_encoder(batch[self.config.cloud_key].flatten(0, 1))
         state = self.state_encoder(batch[STATE].flatten(0, 1))
         return torch.cat((points, state), dim=-1).reshape(batch[STATE].shape[0], -1)
@@ -73,6 +82,11 @@ class FlowDP3Policy(PreTrainedPolicy):
     def get_optim_params(self):
         return self.parameters()
 
+    def enable_inference_graph(self) -> None:
+        from .cuda_graph import FlowDP3Graph
+
+        self.inference_graph = FlowDP3Graph(self)
+
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict | None]:
         self.validate_batch(batch)
         return consistency_loss(
@@ -83,7 +97,10 @@ class FlowDP3Policy(PreTrainedPolicy):
     def predict_action_chunk(
         self, batch: dict[str, Tensor], *, noise: Tensor | None = None, **kwargs
     ) -> Tensor:
-        actions = sample_actions(self.model, self.config, self.encode_observation(batch), noise)
+        if self.inference_graph is not None:
+            actions = self.inference_graph.replay(self, batch, noise)
+        else:
+            actions = sample_actions(self.model, self.config, self.encode_observation(batch), noise)
         start = self.config.n_obs_steps - 1
         return actions[:, start : start + self.config.n_action_steps]
 

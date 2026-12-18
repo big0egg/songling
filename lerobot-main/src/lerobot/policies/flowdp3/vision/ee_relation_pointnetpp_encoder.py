@@ -52,7 +52,8 @@ def farthest_point_indices(xyz, count):
     batch = torch.arange(b, device=xyz.device)
     for step in range(count):
         indices[:, step] = farthest
-        chosen[batch, farthest] = True
+        # Advanced indexing with a Python scalar creates a host transfer during capture.
+        chosen.scatter_(1, farthest[:, None], True)
         center = coords[batch, farthest].unsqueeze(1)
         distances = torch.minimum(distances, ((coords - center) ** 2).sum(-1))
         farthest = distances.masked_fill(chosen, -1).argmax(dim=1)
@@ -158,6 +159,21 @@ class EERelationPointNetPPEncoder(nn.Module):
             self.score_b = nn.Sequential(nn.Linear(1, 16), nn.ReLU(), nn.Linear(16, 1))
         self.output_projection = nn.Linear(512 if readout_mode == "dual" else 256, output_dim)
 
+    @staticmethod
+    def validate_vectors(x: torch.Tensor) -> None:
+        if (x[..., 3] < 0).any():
+            raise ValueError("Point cloud distances must be nonnegative")
+        eps = torch.finfo(x.dtype).eps
+        if not torch.allclose(
+            x[..., 3].float(),
+            x[..., :3].float().norm(dim=-1),
+            atol=max(1e-5, 2 * eps),
+            rtol=max(1e-4, 2 * eps),
+        ):
+            raise ValueError(
+                "Distance channel is inconsistent with ||relative displacement||; check input normalization/frame"
+            )
+
     def forward(self, geometry_xyz, point_features=None, return_debug=False):
         # Single-tensor calls and state_dict keys remain compatible with the original D encoder.
         if isinstance(point_features, bool):
@@ -177,18 +193,7 @@ class EERelationPointNetPPEncoder(nn.Module):
         if self.debug_checks or return_debug:
             if not torch.isfinite(x).all():
                 raise ValueError("Point cloud contains NaN/Inf")
-            if (x[..., 3] < 0).any():
-                raise ValueError("Point cloud distances must be nonnegative")
-            eps = torch.finfo(x.dtype).eps
-            if not torch.allclose(
-                x[..., 3].float(),
-                x[..., :3].float().norm(dim=-1),
-                atol=max(1e-5, 2 * eps),
-                rtol=max(1e-4, 2 * eps),
-            ):
-                raise ValueError(
-                    "Distance channel is inconsistent with ||relative displacement||; check input normalization/frame"
-                )
+            self.validate_vectors(x)
             if not torch.allclose(u0, x[..., :3]):
                 raise ValueError("Relation geometry must match the first three point feature channels")
         i1 = farthest_point_indices(u0, self.num_centers[0])

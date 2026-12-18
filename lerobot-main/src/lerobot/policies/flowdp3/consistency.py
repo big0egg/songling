@@ -59,11 +59,17 @@ def sample_actions(model: nn.Module, cfg: FlowDP3Config, cond: Tensor, noise: Te
         noise = torch.randn(shape, device=cond.device, dtype=cond.dtype)
     if noise.shape != shape:
         raise ValueError(f"noise must have shape {shape}")
+    x = integrate_actions(model, cfg, cond, noise)
+    if not torch.isfinite(x).all():
+        raise FloatingPointError("nonfinite action prediction")
+    return x
+
+
+def integrate_actions(model: nn.Module, cfg: FlowDP3Config, cond: Tensor, noise: Tensor) -> Tensor:
+    """Tensor-only Euler steps shared by eager inference and CUDA graph capture."""
     x = noise
     dt = (1 - cfg.fm_eps) / cfg.num_inference_steps
     for i in range(cfg.num_inference_steps):
         time = x.new_full((len(cond),), (cfg.fm_eps + i * dt) * cfg.fm_time_scale)
         x = x + dt * model(x, time, cond)
-    if not torch.isfinite(x).all():
-        raise FloatingPointError("nonfinite action prediction")
     return x

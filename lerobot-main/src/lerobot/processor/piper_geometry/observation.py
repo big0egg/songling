@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from lerobot.robots.piper.stream import Cycle
 
     from .calibration import Workspace
+    from .cuda_geometry import CudaGeometry
 
 
 @dataclass
@@ -38,7 +39,12 @@ class Observation:
 
 
 def build_observation(
-    planned_ns: int, capture: Capture | None, feedback: list["Cycle"], ws: "Workspace", tolerance_ms: float
+    planned_ns: int,
+    capture: Capture | None,
+    feedback: list["Cycle"],
+    ws: "Workspace",
+    tolerance_ms: float,
+    gpu_geometry: "CudaGeometry | None" = None,
 ) -> Observation:
     metrics = {"planned_ns": planned_ns}
     if capture is None:
@@ -57,7 +63,9 @@ def build_observation(
         aligned = sample_feedback(feedback, snap.rgb_ns, snap.depth_ns, ws.tool, tolerance_ms)
         state = np.asarray(aligned.pop("state"), dtype=np.float32)
         metrics.update(aligned, sync_ms=(time.monotonic_ns() - start) / 1e6)
-        xyz, vectors = ws.geometry(snap.depth, state[12:15], metrics)
+        geometry = gpu_geometry if gpu_geometry is not None else ws.geometry
+        xyz, vectors = geometry(snap.depth, state[12:15], metrics)
+        metrics.setdefault("geometry_backend", "cpu")
         check_geometry(xyz, vectors, state, ws.geometry.num_points)
     except ValueError as exc:
         return Observation(metrics | {"error": str(exc)}, capture)

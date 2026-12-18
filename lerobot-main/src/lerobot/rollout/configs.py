@@ -95,6 +95,8 @@ class PiperShadowStrategyConfig(RolloutStrategyConfig):
     visualize: bool = False
     warmup: int = 5
     use_cudnn: bool = True
+    gpu_geometry: bool = False
+    cuda_graphs: bool = False
 
 
 @RolloutStrategyConfig.register_subclass("base")
