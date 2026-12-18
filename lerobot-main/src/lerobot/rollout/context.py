@@ -498,6 +498,11 @@ def build_rollout_context(
     fails fast without touching the robot. A missing policy configuration raises
     ``ValueError`` before any policy access.
     """
+    shadow = cfg.strategy.type == "piper_shadow"
+    if shadow or getattr(cfg.robot, "type", None) == "piper_observer":
+        from .strategies.piper_shadow import validate_shadow
+
+        workspace, tolerance_ms = validate_shadow(cfg)
     if isinstance(cfg.inference, RemoteInferenceConfig):
         return build_remote_rollout_context(
             cfg, shutdown_event, teleop_action_processor, robot_action_processor, robot_observation_processor
@@ -527,7 +532,12 @@ def build_rollout_context(
             "Please use `cpu` or `cuda` backend."
         )
 
-    policy = _load_pretrained_policy(policy_config)
+    if shadow:
+        policy = get_policy_class(policy_config.type).from_pretrained(
+            policy_config.pretrained_path, config=policy_config, strict=True, local_files_only=True
+        )
+    else:
+        policy = _load_pretrained_policy(policy_config)
 
     if is_rtc:
         validate_local_chunk_policy(policy)
@@ -566,13 +576,16 @@ def build_rollout_context(
     )
     robot_wrapper, teleop = _prepare_rollout_devices(cfg, processors=processors)
     robot = robot_wrapper.inner
+    if shadow:
+        robot.workspace = workspace
+        robot.tolerance_ms = tolerance_ms
     dataset: LeRobotDataset | None = None
     hardware: HardwareContext | None = None
 
     try:
         # Retain position and base-velocity channels for mobile manipulators, plus cameras.
         # Keep every state and action component of a sim robot, whatever its name.
-        keep_all = isinstance(robot, SimRobot)
+        keep_all = isinstance(robot, SimRobot) or shadow
         all_obs_features = robot.observation_features
         observation_features_hw: dict[str, type | tuple] = {
             k: v
@@ -596,6 +609,14 @@ def build_rollout_context(
             use_videos=cfg.dataset.video if cfg.dataset else True,
         )
         hw_features = hw_to_dataset_features(observation_features_hw, "observation")
+        if shadow:
+            # The cloud is an ENV tensor, not an HWC camera. The shadow strategy
+            # passes it straight to the sync engine, outside build_dataset_frame.
+            dataset_features[policy_config.cloud_key] = {
+                "dtype": "float32",
+                "shape": policy_config.input_features[policy_config.cloud_key].shape,
+                "names": ["point", "channel"],
+            }
         # ``action_features_hw`` is already in checkpoint order, so it *is* the dispatch order.
         ordered_action_keys = list(action_features_hw)
         _assert_state_matches_action_order(dataset_features, ordered_action_keys)

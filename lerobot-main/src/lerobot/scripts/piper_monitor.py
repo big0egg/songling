@@ -11,7 +11,8 @@ from pathlib import Path
 from lerobot.robots.piper.passive import analyze_log
 
 
-def _link(interface: str) -> dict:
+def _link(interface: str, *, single_arm: bool = False) -> dict:
+    """Normal mode supplies ACK only on the explicitly selected, isolated P02 bus."""
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", interface):
         raise ValueError("invalid interface name")
     result = subprocess.run(
@@ -27,11 +28,12 @@ def _link(interface: str) -> dict:
         link["ifname"] != interface
         or link["link_type"] != "can"
         or "UP" not in link["flags"]
-        or info.get("ctrlmode") != ["LISTEN-ONLY"]
+        or info.get("ctrlmode", []) != ([] if single_arm else ["LISTEN-ONLY"])
         or info.get("bittiming", {}).get("bitrate") != 1_000_000
         or info.get("state") != "ERROR-ACTIVE"
     ):
-        raise RuntimeError("requires an already UP, error-active, 1 Mbit/s LISTEN-ONLY CAN interface")
+        mode = "normal (isolated P02 only)" if single_arm else "LISTEN-ONLY"
+        raise RuntimeError(f"requires an already UP, error-active, 1 Mbit/s {mode} CAN interface")
     return link
 
 

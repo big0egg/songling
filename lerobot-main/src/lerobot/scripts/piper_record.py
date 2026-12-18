@@ -41,9 +41,10 @@ class _Archive:
 class PassiveLog:
     """Separate receive thread with bounded history. Never configure links or construct a driver."""
 
-    def __init__(self, root: Path, interface: str, offset: int):
+    def __init__(self, root: Path, interface: str, offset: int, *, single_arm: bool = False):
         self.root, self.interface = root, interface
-        self.before = _link(interface)
+        self.single_arm = single_arm
+        self.before = _link(interface, single_arm=single_arm)
         self.decoder = Decoder(offset, interface)
         self.feedback = deque(maxlen=200)
         self.lock = threading.Lock()
@@ -62,6 +63,8 @@ class PassiveLog:
                 archive = _Archive(self.proc.stdout, log, receipts)
                 for e in self.decoder.read(archive):
                     if e.target:
+                        if self.single_arm:
+                            raise RuntimeError("unexpected P01 traffic on isolated P02 bus")
                         self.target_ns = e.ns if not e.reason else None
                     else:
                         with self.lock:
@@ -70,7 +73,7 @@ class PassiveLog:
             self.failure = exc
 
     def _check(self) -> dict:
-        after = _link(self.interface)
+        after = _link(self.interface, single_arm=self.single_arm)
         a, b = self.before["stats64"], after["stats64"]
         if (
             self.before["ifindex"] != after["ifindex"]

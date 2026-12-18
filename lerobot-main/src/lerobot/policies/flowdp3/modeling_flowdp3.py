@@ -32,6 +32,7 @@ class FlowDP3Policy(PreTrainedPolicy):
             )
         self.state_encoder = nn.Sequential(nn.Linear(23, 64), nn.ReLU(), nn.Linear(64, 64))
         self.model = ConditionalUnet1D(config.action_dim, config.down_dims)
+        self.inference_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         self.reset()
 
     def validate_batch(self, batch: dict[str, Tensor], *, require_action: bool = True) -> None:
@@ -67,6 +68,7 @@ class FlowDP3Policy(PreTrainedPolicy):
 
     def reset(self) -> None:
         self._previous: dict[str, Tensor] = {}
+        self.last_action_chunk: Tensor | None = None
 
     def get_optim_params(self):
         return self.parameters()
@@ -91,6 +93,11 @@ class FlowDP3Policy(PreTrainedPolicy):
         if batch[STATE].ndim == 2:
             current = {key: batch[key] for key in self.config.input_features}
             batch = {k: torch.stack((self._previous.get(k, v), v), dim=1) for k, v in current.items()}
-        action = self.predict_action_chunk(batch, **kwargs)[:, 0]
+        # Expose the exact normalized draw for shadow telemetry without sampling twice.
+        if self.inference_events is not None:
+            self.inference_events[0].record()
+        self.last_action_chunk = self.predict_action_chunk(batch, **kwargs).detach()
+        if self.inference_events is not None:
+            self.inference_events[1].record()
         self._previous = {k: batch[k][:, -1].clone() for k in self.config.input_features}
-        return action
+        return self.last_action_chunk[:, 0]

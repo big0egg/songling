@@ -1,0 +1,20 @@
+robot:
+  type: piper_observer
+  interface: can0
+  workspace: data/runs/v03/workspace.json
+  output: data/inference
+policy:
+  path: outputs/pick_place-D-J7-b80-inference/best_ema
+strategy:
+  type: piper_shadow
+  task_id: 0
+  visualize: true
+  warmup: 5
+  use_cudnn: false
+inference:
+  type: sync
+device: cuda
+fps: 10
+tf32: false
+return_to_initial_position: false
+play_sounds: false

@@ -186,6 +186,7 @@ from lerobot.robots import (  # noqa: F401
     lekiwi,
     omx_follower,
     openarm_follower,
+    piper,
     rebot_b601_follower,
     sim_robot,
     so_follower,

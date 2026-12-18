@@ -170,8 +170,59 @@ python scripts/eval_flowdp3.py outputs/resume-demo/latest.pt --device cuda
 
 ## 3. 推理
 
-**已接通离线动作采样与评估。** 短测权重只用于核验训练链路。以下为未来部署流程，当前训练和评估脚本不会连接机械臂。
+**第一版支持 P02 实时只预测。** [运行配置](configs/inference/piper_flowdp3.yaml)使用 LeRobot 的 `lerobot-rollout`、同步引擎和 [PiPER 只预测策略](lerobot-main/src/lerobot/rollout/strategies/piper_shadow.py)。相机与 CAN 只提供观测。程序不发动作、不使能、不自动回零，退出时释放设备并核对 CAN 收发计数。当前短训权重只用于联调。
 
-1. 每 100 ms 更新一次 P02 状态和矢量点云，保留最近两帧。
-2. 从模型输出的 16 步中取 `[1:9]`，得到从当前时刻开始的 8 步动作。J7 输出关节目标，E10 输出抓取中心目标。
-3. 先离线回放，再在线只预测，核对运动方向、夹爪开合时序和延迟。实机执行需单独验收并授权。
+### 单臂 P02 启动
+
+仅在电脑与 **P02 单臂** 独立相连、确认没有其它控制程序时使用。先检查接口状态。普通模式允许控制器在总线上确认接收，应用层只运行接收程序。单臂只听时现场曾只收到重复的 `0x1C1`。关于确认位的区别，见 [CAN 只听模式说明](https://onlinedocs.microchip.com/oxy/GUID-E48B4A26-F201-4F0A-BCBA-16461582816A-en-US-4/GUID-155CE676-0DE6-40B0-971E-3D49FBFF13DC.html)。
+
+```bash
+conda activate lerobot-cuda
+cd /home/mecx/songling
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+ip -details -statistics link show dev can0
+```
+
+仅当接口处于 `DOWN` 时执行以下初始化。已开启的接口应为 1 Mbit/s、`ERROR-ACTIVE`、普通模式。仅出现在 `ctrlmode_supported` 里的功能表示支持能力。
+
+```bash
+sudo ip link set dev can0 type can bitrate 1000000 listen-only off &&
+  sudo ip link set dev can0 up &&
+  ip -details -statistics link show dev can0
+```
+
+启动四画面预览，运行 60 秒。省略 `--duration=60` 则持续运行，按 Q、Esc、关闭窗口或 Ctrl+C 结束。左右方向键旋转下方两幅图。
+
+```bash
+lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
+    --robot.single_arm=true --duration=60
+```
+
+测试结束后，若本次由你开启接口且已无程序使用，执行 `sudo ip link set dev can0 down`。程序本身不更改 CAN 模式。单臂选项仅用于上述独立接线。如果收到主臂目标、TX 计数变化、链路错误或反馈中断，当前测试将中止。
+
+### 双臂示教时旁路预测
+
+切换接线前结束单臂测试。双臂按第 1 节开启 **硬件只听**，省略 `--robot.single_arm=true`，运行 `lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml`。使用同一个 Conda 环境、工作目录和 `PYTHONPATH`。相机被占用时先退出录制或预览程序。P01 目标不作为模型输入。
+
+### 配置、可视化和日志
+
+- `--strategy.visualize=false` 关闭窗口。四画面分别显示 RGB、原始 Z16 伪彩深度、基座系点云和 TCP 矢量点云。绿色为当前 TCP，黄色为历史，蓝色为 8 步预测，红色为超时预测。按时返回也不代表模型可用于执行。
+- `--policy.path=.../best_ema` 更换模型。保留上一级的 `run.json` 和同目录下的预处理、后处理及统计量。当前支持 FlowDP3 J7、23 维状态和 2048×4 矢量点云。启动会核对任务、标定、点数、动作顺序、权重与归一化参数。更换任务时同时设置 `--strategy.task_id`。
+- 现有 `Sampler` 从 30 Hz RGB-D 中选择 10 Hz 时隙，使用原有 P02 插值和点云算法。采集线程先配对相邻的两份有效观测，再交给容量为 1 的待推理队列。慢推理会覆盖未开始的工作，断帧后需重新凑齐相邻双帧。模型一次生成 16 步，保留 `[1:9]`，同步引擎首步与全部 8 步来自同一次采样。每步为 6 个关节目标角和夹爪宽度，单位 rad、m。
+- 使用 CUDA FP32、10 步采样，默认预热 5 次。该显卡上短序列卷积使用原生 CUDA 更快，`--strategy.use_cudnn=true` 可复测 cuDNN。选项只作用于本次推理，浮点运算次序可能导致细微差异。
+- 每次在 `data/inference/shadow_日期_时间/` 写入配置、CAN 日志、接收时间和 `predictions.jsonl`。退出时另存 `predictions.parquet`、`summary.json`、`latency.json`、`latency.png` 和 `trajectory.png`。长时间运行需留意日志占用的磁盘空间。
+- `prediction_hz` 按相邻预测就绪时间统计吞吐率。`total_ms` 从深度源时间算至完整预测反归一化、有限值检查和 TCP 换算完成，含观测等待，不含画面刷新和执行。`network_ms` 由 CUDA Event 测量，已包含在 `engine_ms` 中。统计包括超时样本，剔除预热和无效观测。总延迟达到 100 ms 即标为 `expired`，只供诊断。另查 `missing_slots`、`on_time_hz`、`link.tx_delta`，避免用平均帧率代替时延验收。
+
+### 2026-12-18 单臂实测
+
+使用 P02、D435i、RTX 4060 Laptop GPU 和 PyTorch 2.9.1+cu128，加载 `outputs/pick_place-D-J7-b80-inference/best_ema`。各组使用 FP32 和 10 步采样。表中延迟单位为 ms，最后一列对应本机 `data/inference/` 下的目录。
+
+| 配置 | 预测数 | 预测 Hz | 缺失时隙 | 网络 P95 | 端到端 P50 | 端到端 P95 | 端到端 P99 | 本机记录 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 四画面，开启 cuDNN，22 秒 | 114 | 5.15 | 106 | 184.93 | 318.57 | 336.92 | 345.87 | `shadow_20261218_180525_997380` |
+| 四画面，默认设置，60 秒 | 599 | 10.00 | 0 | 66.58 | 121.44 | 128.75 | 138.30 | `shadow_20261218_180947_628378` |
+| 无界面，默认设置，30 秒 | 300 | 9.99 | 0 | 61.92 | 119.01 | 123.67 | 127.47 | `shadow_20261218_181054_906588` |
+
+**默认配置维持了约 10 Hz 的吞吐率，899 次预测均超过 100 ms 时限。** 采集可以与上一帧计算并行。四画面下，从深度源时间到主机接收帧的中位耗时为 31.18 ms，点云处理为 25.97 ms，网络为 61.54 ms。关闭窗口后端到端 P95 仍为 123.67 ms。下一步可优先分析网络和点云处理耗时。
+
+两次默认配置实测的显存分配峰值均约 1001 MiB。所有相邻输入时隙间隔都是 100 ms，每条记录包含 8×7 个动作值和 8×3 个 TCP 坐标值，均为有限数。测试期间 CAN 发送数据帧、接收错误和接收丢包计数增量均为 0。结果仅反映预测链路的时延和数据完整性，未验证抓取精度或机械臂执行效果。

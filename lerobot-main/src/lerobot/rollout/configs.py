@@ -86,6 +86,17 @@ class RolloutStrategyConfig(draccus.ChoiceRegistry, abc.ABC):
         return {}
 
 
+@RolloutStrategyConfig.register_subclass("piper_shadow")
+@dataclass
+class PiperShadowStrategyConfig(RolloutStrategyConfig):
+    """Live PiPER predictions with no motor dispatch or episode writes."""
+
+    task_id: int = 0
+    visualize: bool = False
+    warmup: int = 5
+    use_cudnn: bool = True
+
+
 @RolloutStrategyConfig.register_subclass("base")
 @dataclass
 class BaseStrategyConfig(RolloutStrategyConfig):

@@ -1,0 +1,173 @@
+"""Shadow run metadata, per-slot telemetry and host-monotonic latency distributions."""
+
+import json
+import logging
+import time
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import torch
+
+from lerobot.datasets.piper.quality import stats
+
+logger = logging.getLogger(__name__)
+METRICS = (
+    "camera_ms",
+    "prepare_ms",
+    "queue_ms",
+    "sync_ms",
+    "geometry_ms",
+    "network_ms",
+    "engine_ms",
+    "check_ms",
+    "total_ms",
+)
+
+
+def summarize(rows: list[dict], overwritten: int) -> dict:
+    counts = Counter(r["status"] for r in rows)
+    measured = [r for r in rows if r["status"] in ("valid", "expired")]
+    latency = {key: stats([r[key] for r in measured]) for key in METRICS}
+    gaps = sum(
+        max(0, (b["planned_ns"] - a["planned_ns"]) // 100_000_000 - 1)
+        for a, b in zip(rows, rows[1:], strict=False)
+    )
+    seconds = (rows[-1]["planned_ns"] - rows[0]["planned_ns"]) / 1e9 if rows else 0
+    hz = (
+        (len(measured) - 1) * 1e9 / (measured[-1]["ready_ns"] - measured[0]["ready_ns"])
+        if len(measured) > 1
+        else 0
+    )
+    return {
+        "slots": len(rows) + gaps,
+        "status": dict(counts),
+        "invalid_reasons": dict(Counter(r["error"] for r in rows if r.get("error"))),
+        "missing_slots": gaps,
+        "overwritten": overwritten,
+        "measured": len(measured),
+        "span_s": seconds,
+        "prediction_hz": hz,
+        "on_time_hz": counts["valid"] / (seconds + 0.1),
+        "latency_ms": latency,
+        "p95_under_100ms": bool(measured and latency["total_ms"]["p95"] < 100),
+    }
+
+
+def _save(path: Path, data: dict) -> None:
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf8")
+
+
+class ShadowLog:
+    def __init__(self, robot, cfg):
+        self.root = robot.root
+        self.started = None
+        self.count = 0
+        self.overwritten = 0
+        _save(
+            self.root / "metadata.json",
+            {
+                "checkpoint": str(cfg.policy.pretrained_path),
+                "calibration_id": robot.workspace.profile["calibration_id"],
+                "task_id": cfg.strategy.task_id,
+                "interface": cfg.robot.interface,
+                "device": torch.cuda.get_device_name(),
+                "torch": str(torch.__version__),
+                "visualize": cfg.strategy.visualize,
+                "use_cudnn": cfg.strategy.use_cudnn,
+                "fps": cfg.fps,
+                "warmup": cfg.strategy.warmup,
+                "policy": cfg.policy.type,
+                "action_key": cfg.policy.action_key,
+                "ablation": cfg.policy.ablation,
+                "tf32": cfg.tf32,
+                "dispatch": False,
+                "single_arm": cfg.robot.single_arm,
+            },
+        )
+        self.stream = (self.root / "predictions.jsonl").open("x", buffering=1)
+
+    def begin(self, robot) -> None:
+        self.started = time.monotonic()
+        self.overwritten = robot.overwritten
+
+    @property
+    def fps(self) -> float:
+        return self.count / max(0.1, time.monotonic() - self.started)
+
+    def write(self, row: dict) -> None:
+        self.stream.write(json.dumps(row, allow_nan=False) + "\n")
+        self.count += int(row["status"] in ("valid", "expired"))
+
+    def finish(self, robot) -> None:
+        self.stream.close()
+        with (self.root / "predictions.jsonl").open() as f:
+            rows = [json.loads(line) for line in f]
+        report = summarize(rows, robot.overwritten - self.overwritten)
+        report.update(link=robot.bus.counters, peak_vram_mib=torch.cuda.max_memory_allocated() / 2**20)
+        _save(self.root / "summary.json", report)
+        _save(self.root / "latency.json", report["latency_ms"])
+        logger.info(
+            "Shadow %s | %.2f Hz | %s | total ms %s | CAN TX delta %s",
+            self.root,
+            report["prediction_hz"],
+            report["status"],
+            report["latency_ms"]["total_ms"],
+            (report["link"] or {}).get("tx_delta", "unverified"),
+        )
+        if rows:
+            keys = sorted(set().union(*(r.keys() for r in rows)))
+            pq.write_table(
+                pa.table({k: [r.get(k) for r in rows] for k in keys}), self.root / "predictions.parquet"
+            )
+        if report["measured"]:
+            _plot(self.root, [r for r in rows if r["status"] in ("valid", "expired")])
+
+
+def _plot(root: Path, rows: list[dict]) -> None:
+    """Small summary plots using the same OpenCV dependency as the camera."""
+    import cv2
+
+    t = np.array([(r["planned_ns"] - rows[0]["planned_ns"]) / 1e9 for r in rows])
+    x = (84 + 980 * t / max(0.1, t[-1])).astype(int)
+    palette = [(255, 178, 95), (100, 227, 163), (215, 141, 233), (44, 199, 255), (91, 93, 241)]
+
+    def plot(canvas, top, height, series, limits):
+        low, high = limits
+
+        def label(text, xx, yy, color=(220, 218, 211)):
+            cv2.putText(canvas, text, (int(xx), yy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+
+        for k in range(5):
+            y = top + height * k // 4
+            cv2.line(canvas, (84, y), (1064, y), (63, 48, 35))
+            label(f"{high - k * (high - low) / 4:.2f}", 8, y + 5)
+        for k in range(6):
+            label(f"{t[-1] * k / 5:.1f}s", 75 + 196 * k, top + height + 24)
+        for i, (name, values) in enumerate(series.items()):
+            label(name, 84 + i * 197, top - 15, palette[i])
+            y = (top + height * (high - np.asarray(values)) / (high - low)).astype(int)
+            points = np.column_stack((x, y)).astype(np.int32)
+            cv2.polylines(canvas, [points], False, palette[i], 2, cv2.LINE_AA)
+            cv2.circle(canvas, tuple(points[-1]), 2, palette[i], -1)
+
+    latency = np.full((450, 1120, 3), (39, 26, 16), dtype=np.uint8)
+    series = {key: [r[key] for r in rows] for key in ("total_ms", "geometry_ms", "network_ms", "camera_ms")}
+    series["deadline_ms"] = [100] * len(rows)
+    plot(latency, 58, 342, series, (0, 1.05 * max(100, max(series["total_ms"]))))
+    trajectory = np.full((780, 1120, 3), (39, 26, 16), dtype=np.uint8)
+    for i, axis in enumerate("XYZ"):
+        a = [r["state"][12 + i] for r in rows]
+        b = [r["tcp"][0][i] for r in rows]
+        plot(
+            trajectory,
+            50 + 260 * i,
+            170,
+            {f"TCP {axis} (m)": a, f"Predicted {axis} (m)": b},
+            (min(a + b) - 0.02, max(a + b) + 0.02),
+        )
+    for name, canvas in (("latency", latency), ("trajectory", trajectory)):
+        if not cv2.imwrite(str(root / f"{name}.png"), canvas):
+            raise OSError(f"could not save {name}.png")
