@@ -54,12 +54,13 @@ def _decode(msg, target: bool, ns: int, end_ns: int) -> Cycle:
 class Decoder:
     """Keep no driver or bus object. The SDK parser is only given complete groups."""
 
-    def __init__(self, offset_ns: int = 0, channel: str | None = None):
+    def __init__(self, offset_ns: int = 0, channel: str | None = None, *, stop_on_fault: bool = False):
         from piper_sdk import C_PiperParserV3, PiperMessage_V3
 
         self.parser, self.msg = C_PiperParserV3(), PiperMessage_V3()
         self.offset_ns = offset_ns
         self.channel = channel
+        self.stop_on_fault = stop_on_fault
         self.first_ns = self.last_ns = None
         self.cycles = {_TARGET[0]: _Cycle(_TARGET), _FEEDBACK[0]: _Cycle(_FEEDBACK)}
 
@@ -89,6 +90,14 @@ class Decoder:
                 raise ValueError("unexpected channel/frame or regressing CAN clock")
             self.last_ns = ns
             key = frame.arbitration_id
+            # Check each status immediately, even if its group never completes.
+            if self.stop_on_fault and key == 0x2A1:
+                if len(frame.data) != 8:
+                    raise RuntimeError("malformed P02 status")
+                status, error = frame.data[1], int.from_bytes(frame.data[6:8], "big")
+                if status or error:
+                    fault = "collision" if status == 7 else "arm fault"
+                    raise RuntimeError(f"P02 {fault}: status={status:#04x}, error={error:#06x}")
             if key not in _FEEDBACK and key not in _TARGET:
                 continue
             target = key in _TARGET

@@ -12,6 +12,7 @@ from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, STATE_NAMES
 
 from ..config import RobotConfig
 from ..robot import Robot
+from .protection import PiperProtection
 
 
 @RobotConfig.register_subclass("piper_observer")
@@ -19,6 +20,7 @@ from ..robot import Robot
 class PiperObserverConfig(RobotConfig):
     interface: str = "can0"
     workspace: Path = Path("data/runs/v03/workspace.json")
+    protection_snapshot: Path = Path("data/inference/p02_protection.json")
     output: Path = Path("data/inference")
     single_arm: bool = False
 
@@ -75,6 +77,7 @@ class PiperObserver(Robot):
         if self.is_connected:
             raise RuntimeError("observer already connected")
         cfg = self.config
+        self.protection = PiperProtection(cfg.protection_snapshot, cfg.interface)
         _link(cfg.interface, single_arm=cfg.single_arm)
         self.root.mkdir(parents=True, exist_ok=False)
         self._stop.clear()
@@ -87,7 +90,9 @@ class PiperObserver(Robot):
                 pipe.wait_for_frames(2000)
             clock = HostClock.now()
             self.bus = resources.enter_context(
-                PassiveLog(self.root, cfg.interface, clock.offset, single_arm=cfg.single_arm)
+                PassiveLog(
+                    self.root, cfg.interface, clock.offset, single_arm=cfg.single_arm, stop_on_fault=True
+                )
             )
             (self.root / "clock.json").write_text(json.dumps({"offset_ns": clock.offset}))
             worker = threading.Thread(target=self._read, args=(pipe, clock), name="piper-rgbd", daemon=True)

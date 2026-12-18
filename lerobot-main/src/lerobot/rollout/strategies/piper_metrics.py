@@ -29,8 +29,10 @@ METRICS = (
 
 def summarize(rows: list[dict], overwritten: int) -> dict:
     counts = Counter(r["status"] for r in rows)
-    measured = [r for r in rows if r["status"] in ("valid", "expired")]
-    latency = {key: stats([r[key] for r in measured]) for key in METRICS}
+    measured = [r for r in rows if r["status"] in ("valid", "blocked", "expired")]
+    refills = [r for r in measured if r.get("action_index", 0) == 0]
+    refill_total = stats([r["total_ms"] for r in refills])
+    latency = {key: stats([r[key] for r in measured if r[key] is not None]) for key in METRICS}
     gaps = sum(
         max(0, (b["planned_ns"] - a["planned_ns"]) // 100_000_000 - 1)
         for a, b in zip(rows, rows[1:], strict=False)
@@ -50,10 +52,14 @@ def summarize(rows: list[dict], overwritten: int) -> dict:
         "measured": len(measured),
         "geometry_backends": dict(Counter(r.get("geometry_backend", "cpu") for r in measured)),
         "span_s": seconds,
-        "prediction_hz": hz,
-        "on_time_hz": counts["valid"] / (seconds + 0.1),
+        "slot_hz": hz,
+        "network_calls": len(refills),
+        "prediction_hz": len(refills) / (seconds + 0.1),
+        "on_time_hz": (counts["valid"] + counts["blocked"]) / (seconds + 0.1),
+        "limit_reasons": dict(Counter(reason for r in measured for reason in r.get("limit_reasons", []))),
+        "refill_total_ms": refill_total,
         "latency_ms": latency,
-        "p95_under_100ms": bool(measured and latency["total_ms"]["p95"] < 100),
+        "p95_under_100ms": bool(refills and refill_total["p95"] < 100),
     }
 
 
@@ -87,6 +93,7 @@ class ShadowLog:
                 "ablation": cfg.policy.ablation,
                 "tf32": cfg.tf32,
                 "dispatch": False,
+                "protection": robot.protection.metadata,
                 "single_arm": cfg.robot.single_arm,
             },
         )
@@ -102,7 +109,7 @@ class ShadowLog:
 
     def write(self, row: dict) -> None:
         self.stream.write(json.dumps(row, allow_nan=False) + "\n")
-        self.count += int(row["status"] in ("valid", "expired"))
+        self.count += int(row["status"] in ("valid", "blocked", "expired"))
 
     def finish(self, robot) -> None:
         self.stream.close()
@@ -113,11 +120,11 @@ class ShadowLog:
         _save(self.root / "summary.json", report)
         _save(self.root / "latency.json", report["latency_ms"])
         logger.info(
-            "Shadow %s | %.2f Hz | %s | total ms %s | CAN TX delta %s",
+            "Shadow %s | network %.2f Hz | %s | refill ms %s | CAN TX delta %s",
             self.root,
             report["prediction_hz"],
             report["status"],
-            report["latency_ms"]["total_ms"],
+            report["refill_total_ms"],
             (report["link"] or {}).get("tx_delta", "unverified"),
         )
         if rows:
@@ -126,7 +133,7 @@ class ShadowLog:
                 pa.table({k: [r.get(k) for r in rows] for k in keys}), self.root / "predictions.parquet"
             )
         if report["measured"]:
-            _plot(self.root, [r for r in rows if r["status"] in ("valid", "expired")])
+            _plot(self.root, [r for r in rows if r["status"] in ("valid", "blocked", "expired")])
 
 
 def _plot(root: Path, rows: list[dict]) -> None:
@@ -151,19 +158,23 @@ def _plot(root: Path, rows: list[dict]) -> None:
             label(f"{t[-1] * k / 5:.1f}s", 75 + 196 * k, top + height + 24)
         for i, (name, values) in enumerate(series.items()):
             label(name, 84 + i * 197, top - 15, palette[i])
-            y = (top + height * (high - np.asarray(values)) / (high - low)).astype(int)
-            points = np.column_stack((x, y)).astype(np.int32)
-            cv2.polylines(canvas, [points], False, palette[i], 2, cv2.LINE_AA)
-            cv2.circle(canvas, tuple(points[-1]), 2, palette[i], -1)
+            y = top + height * (high - np.asarray(values)) / (high - low)
+            points = np.column_stack((x, y))[np.isfinite(y)].astype(np.int32)
+            if len(points):
+                cv2.polylines(canvas, [points], False, palette[i], 2, cv2.LINE_AA)
+                cv2.circle(canvas, tuple(points[-1]), 2, palette[i], -1)
 
     latency = np.full((450, 1120, 3), (39, 26, 16), dtype=np.uint8)
-    series = {key: [r[key] for r in rows] for key in ("total_ms", "geometry_ms", "network_ms", "camera_ms")}
+    series = {
+        key: [float(r[key]) if r[key] is not None else np.nan for r in rows]
+        for key in ("total_ms", "geometry_ms", "network_ms", "camera_ms")
+    }
     series["deadline_ms"] = [100] * len(rows)
     plot(latency, 58, 342, series, (0, 1.05 * max(100, max(series["total_ms"]))))
     trajectory = np.full((780, 1120, 3), (39, 26, 16), dtype=np.uint8)
     for i, axis in enumerate("XYZ"):
         a = [r["state"][12 + i] for r in rows]
-        b = [r["tcp"][0][i] for r in rows]
+        b = [r["tcp"][r.get("action_index", 0)][i] for r in rows]
         plot(
             trajectory,
             50 + 260 * i,

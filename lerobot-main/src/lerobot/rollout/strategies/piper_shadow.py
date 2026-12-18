@@ -125,9 +125,14 @@ def validate_shadow(cfg: RolloutConfig) -> tuple[Workspace, float]:
     return ws, recording["max_sync_ms"]
 
 
-def decode_prediction(first, chunk, workspace: Workspace) -> tuple[np.ndarray, np.ndarray]:
-    if chunk.shape != (1, 8, 7) or first.shape != (7,) or not torch.allclose(first, chunk[0, 0]):
-        raise ValueError("unexpected action shape or first step differs from the engine")
+def decode_prediction(first, chunk, workspace: Workspace, index: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    if (
+        chunk.shape != (1, 8, 7)
+        or first.shape != (7,)
+        or not 0 <= index < 8
+        or not torch.allclose(first, chunk[0, index])
+    ):
+        raise ValueError("unexpected action shape or engine action differs from the queued step")
     actions = chunk[0].detach().cpu().numpy()
     if not np.isfinite(actions).all():
         raise ValueError("nonfinite J7")
@@ -166,6 +171,7 @@ class PiperShadowStrategy(RolloutStrategy):
             ctx.hardware.robot_wrapper.get_observation()
         with torch.backends.cudnn.flags(enabled=self.config.use_cudnn, allow_tf32=False):
             for _ in range(self.config.warmup):
+                policy.drop_queued_actions()
                 engine.get_action(robot.sample.inputs())
         torch.cuda.synchronize()
         engine.reset()
@@ -176,14 +182,21 @@ class PiperShadowStrategy(RolloutStrategy):
     def run(self, ctx: RolloutContext) -> None:
         # Native CUDA conv1d can be faster on very short sequences. Limit this
         # choice to this session, including exception and interruption paths.
-        with torch.backends.cudnn.flags(enabled=self.config.use_cudnn, allow_tf32=False):
-            self._predict(ctx)
+        try:
+            with torch.backends.cudnn.flags(enabled=self.config.use_cudnn, allow_tf32=False):
+                self._predict(ctx)
+        finally:
+            self._require_engine().reset()
 
     def _predict(self, ctx: RolloutContext) -> None:
         engine = self._require_engine()
         wrapper = ctx.hardware.robot_wrapper
         robot = wrapper.inner
         cfg = ctx.runtime.cfg
+        policy = ctx.policy.policy
+        last_slot = None
+        chunk_start = None
+        chunk_depth = None
         # Sampler is the sole 10 Hz clock. Extra timer.wait() would add a second clock.
         self.log.begin(robot)
         start_ns = time.monotonic_ns()
@@ -196,6 +209,9 @@ class PiperShadowStrategy(RolloutStrategy):
             row = sample.metrics
             if row["planned_ns"] < start_ns:
                 continue  # Drop pending warmup samples from the measurement window.
+            if last_slot is not None and row["planned_ns"] - last_slot != PERIOD:
+                engine.reset()  # A superseded slot must never shift the remaining targets.
+            last_slot = row["planned_ns"]
             if sample.state is None or robot.previous is None:
                 engine.reset()
                 row.update(status="invalid" if sample.state is None else "priming")
@@ -208,19 +224,40 @@ class PiperShadowStrategy(RolloutStrategy):
             start = time.monotonic_ns()
             first = engine.get_action(obs)
             inferred = time.monotonic_ns()
-            chunk = ctx.policy.postprocessor(ctx.policy.policy.last_action_chunk)
-            actions, tcp = decode_prediction(first, chunk, robot.workspace)
+            index = policy.action_index
+            if index == 0:
+                chunk_start, chunk_depth = last_slot, row["depth_ns"]
+            if chunk_start is None or chunk_depth is None or chunk_start + index * PERIOD != last_slot:
+                raise RuntimeError("action queue out of sync with observation slots")
+            chunk = ctx.policy.postprocessor(policy.last_action_chunk)
+            actions, tcp = decode_prediction(first, chunk, robot.workspace, index)
+            checks = robot.protection.check(actions[index], sample.state, PERIOD / 1e9)
+            if robot.bus.failure is not None:
+                raise RuntimeError("P02 feedback fault during inference") from robot.bus.failure
             ready = time.monotonic_ns()
             elapsed = (ready - row["depth_ns"]) / 1e6
-            status = "expired" if ready - row["depth_ns"] >= PERIOD else "valid"
+            deadline = min(row["depth_ns"] + PERIOD, chunk_depth + (index + 1) * PERIOD)
+            status = "valid" if checks["limits_ok"] else "blocked"
+            if ready >= deadline:
+                status = "expired"
+                engine.reset()
             row.update(
+                **checks,
                 status=status,
+                chunk_planned_ns=chunk_start,
+                chunk_depth_ns=chunk_depth,
+                action_index=index,
+                queue_remaining=policy.count_queued_actions(),
+                candidate=actions[index].tolist(),
+                accepted_action=checks["limited_action"] if status == "valid" else None,
+                deadline_ns=deadline,
+                dispatch_allowed=False,
                 previous_depth_ns=robot.previous.metrics["depth_ns"],
                 previous_planned_ns=robot.previous.metrics["planned_ns"],
                 queue_ms=(start - row["observation_ready_ns"]) / 1e6,
                 inference_start_ns=start,
                 ready_ns=ready,
-                network_ms=self.events[0].elapsed_time(self.events[1]),
+                network_ms=self.events[0].elapsed_time(self.events[1]) if index == 0 else None,
                 engine_ms=(inferred - start) / 1e6,
                 check_ms=(ready - inferred) / 1e6,
                 total_ms=elapsed,
@@ -231,15 +268,16 @@ class PiperShadowStrategy(RolloutStrategy):
             )
             self.log.write(row)
             if self.preview:
-                self.preview.update(sample, tcp, self.log.fps)
+                self.preview.update(sample, tcp[index:], self.log.fps)
             engine.pump_query(obs)
             if time.monotonic() - last_report >= 5:
                 last_report = time.monotonic()
                 logger.info(
-                    "Shadow %.2f Hz | geometry %.1f | network %.1f | total %.1f ms | %s",
+                    "Shadow %.2f Hz | step %d/8 | geometry %.1f | engine %.1f | total %.1f ms | %s",
                     self.log.fps,
+                    index + 1,
                     row["geometry_ms"],
-                    row["network_ms"],
+                    row["engine_ms"],
                     elapsed,
                     status,
                 )

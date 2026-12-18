@@ -1,5 +1,6 @@
 """FlowDP3 for PiPER. Inputs and outputs use the LeRobot processor's normalized space."""
 
+from collections import deque
 from typing import TYPE_CHECKING
 
 import torch
@@ -7,6 +8,7 @@ from torch import Tensor, nn
 
 from lerobot.common.piper import CLOUD, STATE
 from lerobot.policies.pretrained import PreTrainedPolicy
+from lerobot.utils.constants import ACTION
 
 from .conditional_unet1d import ConditionalUnet1D
 from .configuration_flowdp3 import FlowDP3Config
@@ -77,7 +79,9 @@ class FlowDP3Policy(PreTrainedPolicy):
 
     def reset(self) -> None:
         self._previous: dict[str, Tensor] = {}
+        self._queues = {ACTION: deque(maxlen=self.config.n_action_steps)}
         self.last_action_chunk: Tensor | None = None
+        self.action_index = -1
 
     def get_optim_params(self):
         return self.parameters()
@@ -106,15 +110,22 @@ class FlowDP3Policy(PreTrainedPolicy):
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs) -> Tensor:
-        """Replan every step. Duplicate the first frame only at the start of a rollout."""
+        """Like LeRobot DiffusionPolicy, update observations every tick and refill only when empty."""
         if batch[STATE].ndim == 2:
             current = {key: batch[key] for key in self.config.input_features}
             batch = {k: torch.stack((self._previous.get(k, v), v), dim=1) for k, v in current.items()}
-        # Expose the exact normalized draw for shadow telemetry without sampling twice.
-        if self.inference_events is not None:
-            self.inference_events[0].record()
-        self.last_action_chunk = self.predict_action_chunk(batch, **kwargs).detach()
-        if self.inference_events is not None:
-            self.inference_events[1].record()
+        queue = self._queues[ACTION]
+        if not queue:
+            if self.inference_events is not None:
+                self.inference_events[0].record()
+            self.last_action_chunk = self.predict_action_chunk(batch, **kwargs).detach()
+            if self.inference_events is not None:
+                self.inference_events[1].record()
+            queue.extend(self.last_action_chunk.transpose(0, 1))
+        else:
+            self.validate_batch(batch, require_action=False)
+            if batch[STATE].shape[0] != queue[0].shape[0]:
+                raise ValueError("reset the action queue before changing batch size")
         self._previous = {k: batch[k][:, -1].clone() for k in self.config.input_features}
-        return self.last_action_chunk[:, 0]
+        self.action_index = self.config.n_action_steps - len(queue)
+        return queue.popleft()

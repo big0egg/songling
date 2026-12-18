@@ -72,8 +72,23 @@ def test_sync_engine_reuses_one_draw_and_real_history():
     assert actions.shape == (8, 7) and xyz.shape == (8, 3)
     with pytest.raises(ValueError):
         decode_prediction(first + 1, actual, workspace)
+    with torch.inference_mode():
+        for i in range(1, 8):
+            obs = sample(i + 1, i + 1).pair(sample(i, i))
+            step = engine.get_action(obs)
+            assert policy.action_index == i and policy.count_queued_actions() == 7 - i
+            torch.testing.assert_close(step, actual[0, i])
+            decode_prediction(step, actual, workspace, i)
+        old_chunk = policy.last_action_chunk
+        engine.get_action(sample(9, 9).pair(sample(8, 8)))
+        assert policy.action_index == 0 and policy.count_queued_actions() == 7
+        assert policy.last_action_chunk is not old_chunk
     engine.reset()
-    assert policy.last_action_chunk is None and not policy._previous
+    assert (
+        policy.last_action_chunk is None
+        and not policy._previous
+        and not policy.count_queued_actions()
+    )
 
 
 def test_checkpoint_rejects_mismatched_action_statistics(tmp_path):

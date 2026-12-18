@@ -191,6 +191,14 @@ sudo ip link set dev can0 type can bitrate 1000000 listen-only off &&
   ip -details -statistics link show dev can0
 ```
 
+推理启动前读取 `data/inference/p02_protection.json`。本机已保存 2026-12-18 的 P02 回读结果。该文件只记录查询时的设置，不随 Git 分发。首次使用、换臂或更改控制器参数后，确认单独接入本项目的 P02（固件 S-V1.8-8）、机械臂空闲且没有其他控制程序，再单独运行下面的查询。双臂示教时不要运行查询。
+
+```bash
+python -m lerobot.scripts.piper_read_protection --interface can0 --isolated-p02
+```
+
+查询程序只发送 6 帧 `0x472` 和 1 帧 `0x477`，核对反馈、总线计数和参数，既不使能也不写入控制器。查询报错时不要继续使用旧文件。普通推理只读取本地文件，不发送查询。快照缺失、原始回复和参数不符、速度上限无效或任一关节碰撞保护关闭时，程序拒绝启动。若指定其他文件，使用 `--robot.protection_snapshot=路径`。
+
 启动四画面预览，运行 60 秒。省略 `--duration=60` 则持续运行，按 Q、Esc、关闭窗口或 Ctrl+C 结束。左右方向键旋转下方两幅图。
 
 ```bash
@@ -204,14 +212,39 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
 
 切换接线前结束单臂测试。双臂按第 1 节开启 **硬件只听**，省略 `--robot.single_arm=true`，运行 `lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml`。使用同一个 Conda 环境、工作目录和 `PYTHONPATH`。相机被占用时先退出录制或预览程序。P01 目标不作为模型输入。
 
+### 动作队列和四项保护
+
+沿用 LeRobot 的同步引擎和 Diffusion 策略的动作队列机制。FlowDP3 一次生成 16 步，保留 `[1:9]`。观测每 100 ms 更新一次，每次从队列取一个目标。连续有效时，8 步用完才重新推理，动作时隙为 10 Hz，网络约为 1.25 Hz。跳帧、缺失有效观测或动作过期会清空队列。下一次预测使用最新相邻双帧。没有额外的相邻动作平滑或连续性检查。
+
+本机 [V3 限位检查](lerobot-main/src/lerobot/robots/piper/protection.py) 使用 `piper_sdk 0.7.0a1`。只预测进程在无 CAN 连接的 SDK 实例中打开关节和夹爪限位，保留原始传感器反馈。速度和碰撞等级来自 P02 参数快照。这些设置只反映本机本次回读，其他进程有各自的 SDK 设置。
+
+| 项目 | P02 实测或软件设置 | 触发时的处理 |
+| --- | --- | --- |
+| 关节角 | 控制器 J1 至 J6 的范围依次为 ±150°、0～180°、−170～0°、±100°、±70°、±180°。与 SDK 限位取交集后依次为 ±149.995°、0～179.909°、−169.997～0°、±99.981°、±69.901°、±120° | SDK 将越界值截到边界。程序记录限幅结果，拦截原动作。J5 的 70° 会限到 69.901° |
+| 夹爪宽度 | SDK 宽度模式 0～70 mm | 负值限到 0，70.98 mm 限到 70 mm。越界动作被拦截。限幅不能修正反馈零偏或保证实际开口 |
+| 关节速度 | 6 轴各 3.00 rad/s | 用限幅后目标与当前实测角度之差的绝对值除以 0.1 s，逐轴检查所需平均速度。同时检查实测关节速度的绝对值。任一超限即拦截该步 |
+| 碰撞保护 | 6 轴均为 3 级。0 为关闭，1～8 为检测等级 | 一旦收到 `0x2A1` 的机械臂状态 `0x07`，退出只预测流程并清空队列。其他非零机械臂状态或错误码也会中止。不自动复位或清错 |
+
+对按时返回的越界动作标记 `blocked`，继续逐步检查剩余预测以便诊断。`candidate` 保存当前原始目标，`limited_action` 保存限幅值，`required_rad_s` 和 `limit_reasons` 记录所需速度与原因。只有 `valid` 才写入非空的 `accepted_action`，所有状态的 `dispatch_allowed` 均为 `false`。程序不发制动或急停指令。控制器实际超速或碰撞时的制动方式及停止距离未经实测，不能由参数回读推断。
+
+2026-12-18 离线对照只检查位置、夹爪和速度，不统计运行时延。
+
+| 输入 | 检查结果 |
+| --- | --- |
+| `task_000_pick_place` 两段遥操作中可训练且动作和反馈有效的 755 帧 | 709 帧通过，34 帧 J5 超出 SDK 范围，12 帧夹爪超宽，0 帧触发速度检查。J5 最大为 70°，夹爪最大为 70.98 mm |
+| 下方两段 GPU 加速单臂静止日志，每 8 个时隙取一组历史预测并按顺序取值 | 900 个候选动作均有至少一个关节的所需平均速度超限。机械臂未跟随目标，结果仅供排查当前短训模型与起始姿态，不能作为闭环拦截率 |
+
+参考松灵官方 [V3 夹爪限位实现](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/interface/piper_interface_v3.py)、[关节限位实现](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/interface/piper_interface_v2.py)、[速度单位及碰撞等级](https://github.com/agilexrobotics/piper_sdk/blob/master/assets/V2/INTERFACE_V2.MD) 和 [V3 状态反馈](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/piper_msgs/msg_v3/feedback/arm_feedback_status.py)。
+
 ### 配置、可视化和日志
 
-- `--strategy.visualize=false` 关闭窗口。四画面分别显示 RGB、原始 Z16 伪彩深度、基座系点云和 TCP 矢量点云。绿色为当前 TCP，黄色为历史，蓝色为 8 步预测，红色为超时预测。按时返回也不代表模型可用于执行。
+- `--strategy.visualize=false` 关闭窗口。四画面分别显示 RGB、原始 Z16 伪彩深度、基座系点云和 TCP 矢量点云。绿色为当前 TCP，黄色为历史，蓝色为从当前步开始的剩余预测。当前步被拦截或超时时，剩余轨迹显示为红色。界面标出当前步序号，`queued` 表示本步直接取自队列。
 - `--policy.path=.../best_ema` 更换模型。保留上一级的 `run.json` 和同目录下的预处理、后处理及统计量。当前支持 FlowDP3 J7、23 维状态和 2048×4 矢量点云。启动会核对任务、标定、点数、动作顺序、权重与归一化参数。更换任务时同时设置 `--strategy.task_id`。
-- 现有 `Sampler` 从 30 Hz RGB-D 中选择 10 Hz 时隙，使用原有 P02 插值和点云算法。采集线程先配对相邻的两份有效观测，再交给容量为 1 的待推理队列。慢推理会覆盖未开始的工作，断帧后需重新凑齐相邻双帧。模型一次生成 16 步，保留 `[1:9]`，同步引擎首步与全部 8 步来自同一次采样。每步为 6 个关节目标角和夹爪宽度，单位 rad、m。
+- 现有 `Sampler` 从 30 Hz RGB-D 中选择 10 Hz 时隙，使用原有 P02 插值和点云算法。采集线程先配对相邻的两份有效观测，再交给容量为 1 的待推理队列。慢推理会覆盖未开始的工作，断帧后需重新凑齐相邻双帧。每步为 6 个关节目标角和夹爪宽度，单位 rad、m。
 - 使用 CUDA FP32、10 步采样，默认预热 5 次。该显卡上短序列卷积使用原生 CUDA 更快，`--strategy.use_cudnn=true` 可复测 cuDNN。选项只作用于本次推理，浮点运算次序可能导致细微差异。
 - 每次在 `data/inference/shadow_日期_时间/` 写入配置、CAN 日志、接收时间和 `predictions.jsonl`。退出时另存 `predictions.parquet`、`summary.json`、`latency.json`、`latency.png` 和 `trajectory.png`。长时间运行需留意日志占用的磁盘空间。
-- `prediction_hz` 按相邻预测就绪时间统计吞吐率。`total_ms` 从深度源时间算至完整预测反归一化、有限值检查和 TCP 换算完成，含观测等待，不含画面刷新和执行。`network_ms` 由 CUDA Event 测量，已包含在 `engine_ms` 中。统计包括超时样本，剔除预热和无效观测。总延迟达到 100 ms 即标为 `expired`，只供诊断。另查 `missing_slots`、`on_time_hz`、`link.tx_delta`，避免用平均帧率代替时延验收。
+- `slot_hz` 统计动作时隙处理频率，`prediction_hz` 统计网络调用频率。`total_ms` 从当前深度源时间算到该步反归一化、TCP 换算和保护检查完成，不含画面刷新和执行。达到当前帧 100 ms 时限或整组预测中该步的原始截止时间即标为 `expired`。超时优先显示，保留越界原因。
+- `network_ms` 由 CUDA Event 测量，已包含在 `engine_ms` 中。复用队列时为空。看新预测的端到端延迟时使用 `summary.json` 的 `refill_total_ms`，避免队列取值稀释网络耗时。统计包括超时样本，剔除预热和无效观测。`on_time_hz` 包含按时被拦截的动作，另查 `status`、`limit_reasons`、`missing_slots` 和 `link.tx_delta`。
 
 ### GPU 点云与 FP32 CUDA Graphs
 
@@ -229,7 +262,7 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
     --strategy.gpu_geometry=false --strategy.cuda_graphs=false
 ```
 
-### 2026-12-18 单臂实测
+### 2026-12-18 单臂实测（接入动作队列和保护检查前）
 
 使用 P02、D435i、RTX 4060 Laptop GPU 和 PyTorch 2.9.1+cu128，加载 `outputs/pick_place-D-J7-b80-inference/best_ema`。各组使用 FP32 和 10 步采样。表中延迟单位为 ms，最后一列对应本机 `data/inference/` 下的目录。
 

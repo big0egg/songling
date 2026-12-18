@@ -66,6 +66,8 @@ def test_loss_sampling_and_restore(tmp_path, key):
     frame = {k: batch[k][:, 0] for k in cfg.input_features}
     current = {k: batch[k][:, 1] for k in cfg.input_features}
     restored.select_action(frame, noise=noise)
+    # Force a replan with the second observation, keeping the first in history.
+    restored.drop_queued_actions()
     torch.testing.assert_close(
         restored.select_action(current, noise=noise), chunk[:, 0]
     )

@@ -43,7 +43,7 @@ def _cloud(xyz, colors, center, current, past, future, yaw, status, vectors):
         cv2.polylines(panel, [project(past)], False, YELLOW, 2, cv2.LINE_AA)
     if status != "priming":
         path = project(np.vstack([current, future]))
-        color = RED if status == "expired" else BLUE
+        color = BLUE if status == "valid" else RED
         cv2.polylines(panel, [path], False, color, 2, cv2.LINE_AA)
         for pt in path[1:]:
             cv2.circle(panel, tuple(pt), 4, color, -1, cv2.LINE_AA)
@@ -76,17 +76,18 @@ def render(sample, tcp, history, center, yaw, hz, scale, gpu):
         label(frame, title, x + 12, y + 19)
     label(frame, "SHADOW   /   TX disabled", 12, 2 * H + 23, GREEN)
     for i, (txt, color) in enumerate(
-        [("TCP", GREEN), ("History", YELLOW), ("Predicted", BLUE), ("Expired", RED)]
+        [("TCP", GREEN), ("History", YELLOW), ("Predicted", BLUE), ("Blocked / late", RED)]
     ):
         label(frame, txt, 280 + 103 * i, 2 * H + 23, color)
     label(frame, "Arrows: rotate   Q: quit", 724, 2 * H + 23)
+    network = "queued" if m["network_ms"] is None else f"{m['network_ms']:.1f} ms"
     label(
         frame,
-        f"{hz:.1f} Hz   GPU {gpu}   {m['vram_mib']:.0f} MiB   Geometry {m['geometry_ms']:.1f} ms"
-        f"   Net {m['network_ms']:.1f} ms   Total {m['total_ms']:.1f} ms   {m['status'].upper()}",
+        f"{hz:.1f} Hz   Step {m.get('action_index', 0) + 1}/8   {gpu} {m['vram_mib']:.0f} MiB   XYZ {m['geometry_ms']:.1f} ms"
+        f"   Net {network}   Total {m['total_ms']:.1f} ms   {m['status'].upper()}",
         12,
         2 * H + 53,
-        RED if m["status"] == "expired" else INK,
+        INK if m["status"] == "valid" else RED,
     )
     return frame
 
