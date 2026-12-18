@@ -5,7 +5,27 @@
 
 ## 1. 数据集录制
 
-在 `/home/mecx/songling` 运行。P01 由人示教，P02 跟随执行。电脑只接收数据，`can0` 需已开启硬件 `LISTEN-ONLY`，速率 1 Mbit/s。
+在 `/home/mecx/songling` 运行。P01 由人示教，P02 跟随执行。电脑通过 `can0` 硬件静默监听，只接收数据。录制程序不会自动启停接口。
+
+### 录制前检查并开启 can0
+
+正式示教和诊断试采都需要先检查接口。重启电脑或重新插拔 USB-CAN 后也要重新检查。
+
+```bash
+ip -details -statistics link show dev can0
+```
+
+如果首行尖括号内有 `UP`，且下方显示 `can <LISTEN-ONLY> state ERROR-ACTIVE` 和 `bitrate 1000000`，可直接录制。仅在 `ctrlmode_supported` 中看到 `LISTEN-ONLY` 表示设备支持该模式，仍需确认实际模式。
+
+如果显示 `DOWN` / `STOPPED`，运行以下命令。配置成功后才会开启接口，最后一行用于复查。
+
+```bash
+sudo ip link set dev can0 type can bitrate 1000000 listen-only on &&
+  sudo ip link set dev can0 up &&
+  ip -details -statistics link show dev can0
+```
+
+如果录制时报 `requires an already UP, error-active, 1 Mbit/s LISTEN-ONLY CAN interface`，请重新核对以上四项。若接口已开启但模式或速率不符，先确认没有其他程序使用它，再执行 `sudo ip link set dev can0 down`，然后按上面的命令重新配置。
 
 ### 按任务录制
 
@@ -41,6 +61,14 @@ python -m lerobot.scripts.piper_record --live --task_id 0 --diagnostic --slots 3
 D435i 以 30 Hz 采集 RGB 和深度，按 10 Hz 保存。每帧以深度时间对齐 P02 反馈，得到 23 维状态。将原生深度反投影到 P02 基座系，在 X [0.03, 0.65]、Y [−0.35, 0.30]、Z [−0.02, 0.35] m 内裁剪，做 8 mm 体素降采样，再用最远点采样（FPS）取 2,048 点。保存 `[2048,3]` XYZ，每个点减去同帧抓取中心并附上距离，生成 `[2048,4]` 矢量点云。诊断模式使用控制器末端作参考。
 
 录制使用工作区 JSON 的 `crop` 参数，必要时用 `--workspace` 指定其他文件。回读时按各自存档核验。若出现 `queue_full`，该帧未写入，需要检查录制负载并重录。
+
+### 录制结束后关闭 can0
+
+连续录制多条轨迹时保持接口开启。全部录完后按 Q 退出，等程序完成写盘并返回终端，再关闭接口。离线回读和导出无需开启 CAN。
+
+```bash
+sudo ip link set dev can0 down
+```
 
 ### 回读与导出
 
