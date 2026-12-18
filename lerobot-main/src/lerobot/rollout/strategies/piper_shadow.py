@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,7 @@ from lerobot.robots.piper import PiperObserverConfig
 
 from ..configs import PiperShadowStrategyConfig, RolloutConfig
 from ..context import RolloutContext
+from ..controller import LinkedEvent
 from .core import RolloutStrategy
 from .piper_metrics import ShadowLog
 
@@ -158,7 +160,11 @@ class PiperShadowStrategy(RolloutStrategy):
         if self.config.visualize:
             from .piper_preview import ShadowPreview
 
-            self.preview = ShadowPreview(ctx.runtime.shutdown_event, robot.workspace.geometry)
+            shutdown = ctx.runtime.shutdown_event
+            # Window close / Q ends the whole session, even between two /start commands.
+            self.preview = ShadowPreview(
+                shutdown.parent if isinstance(shutdown, LinkedEvent) else shutdown, robot.workspace.geometry
+            )
         self.events = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
         policy.inference_events = self.events
         engine = self._require_engine()
@@ -175,18 +181,37 @@ class PiperShadowStrategy(RolloutStrategy):
                 engine.get_action(robot.sample.inputs())
         torch.cuda.synchronize()
         engine.reset()
+        engine.pause()
         torch.cuda.reset_peak_memory_stats()
         logger.info("Shadow ready, TX disabled. Logs in %s", robot.root)
 
+    def bind_interactive_commands(self, dispatch: Callable[[str], None]) -> None:
+        if self.preview is not None:
+            self.preview.bind_commands(dispatch)
+
+    def on_idle(self, ctx: RolloutContext) -> None:
+        # Keep capture health checks and Tk's event loop alive without running the policy.
+        wrapper = ctx.hardware.robot_wrapper
+        wrapper.get_observation()
+        if self.preview:
+            self.preview.update(wrapper.inner.sample, None, 0.0)
+
     @torch.inference_mode()
     def run(self, ctx: RolloutContext) -> None:
+        robot = ctx.hardware.robot_wrapper.inner
+        engine = self._require_engine()
+        engine.resume()
+        self.log.begin(robot)
+        if self.preview:
+            self.preview.history.clear()
         # Native CUDA conv1d can be faster on very short sequences. Limit this
         # choice to this session, including exception and interruption paths.
         try:
             with torch.backends.cudnn.flags(enabled=self.config.use_cudnn, allow_tf32=False):
                 self._predict(ctx)
         finally:
-            self._require_engine().reset()
+            self.log.end(robot)
+            engine.reset()
 
     def _predict(self, ctx: RolloutContext) -> None:
         engine = self._require_engine()
@@ -198,13 +223,18 @@ class PiperShadowStrategy(RolloutStrategy):
         chunk_start = None
         chunk_depth = None
         # Sampler is the sole 10 Hz clock. Extra timer.wait() would add a second clock.
-        self.log.begin(robot)
         start_ns = time.monotonic_ns()
         last_report = time.monotonic()
         while not ctx.runtime.shutdown_event.is_set():
             if cfg.duration and time.monotonic() - self.log.started >= cfg.duration:
                 break
             wrapper.get_observation()
+            if self.preview:
+                self.preview.poll()
+            if ctx.runtime.shutdown_event.is_set() or (
+                cfg.duration and time.monotonic() - self.log.started >= cfg.duration
+            ):
+                break
             sample = robot.sample
             row = sample.metrics
             if row["planned_ns"] < start_ns:
@@ -212,7 +242,13 @@ class PiperShadowStrategy(RolloutStrategy):
             if last_slot is not None and row["planned_ns"] - last_slot != PERIOD:
                 engine.reset()  # A superseded slot must never shift the remaining targets.
             last_slot = row["planned_ns"]
-            if sample.state is None or robot.previous is None:
+            # Never condition the first draw on a frame from before /start.
+            if (
+                sample.state is None
+                or robot.previous is None
+                or robot.previous.metrics["planned_ns"] < start_ns
+                or robot.previous.metrics["depth_ns"] < start_ns
+            ):
                 engine.reset()
                 row.update(status="invalid" if sample.state is None else "priming")
                 self.log.write(row)
@@ -224,6 +260,8 @@ class PiperShadowStrategy(RolloutStrategy):
             start = time.monotonic_ns()
             first = engine.get_action(obs)
             inferred = time.monotonic_ns()
+            if ctx.runtime.shutdown_event.is_set():
+                break
             index = policy.action_index
             if index == 0:
                 chunk_start, chunk_depth = last_slot, row["depth_ns"]
@@ -231,25 +269,24 @@ class PiperShadowStrategy(RolloutStrategy):
                 raise RuntimeError("action queue out of sync with observation slots")
             chunk = ctx.policy.postprocessor(policy.last_action_chunk)
             actions, tcp = decode_prediction(first, chunk, robot.workspace, index)
-            checks = robot.protection.check(actions[index], sample.state, PERIOD / 1e9)
+            limited_action = robot.sdk_limits.apply(actions[index])
             if robot.bus.failure is not None:
                 raise RuntimeError("P02 feedback fault during inference") from robot.bus.failure
             ready = time.monotonic_ns()
             elapsed = (ready - row["depth_ns"]) / 1e6
             deadline = min(row["depth_ns"] + PERIOD, chunk_depth + (index + 1) * PERIOD)
-            status = "valid" if checks["limits_ok"] else "blocked"
+            status = "valid"
             if ready >= deadline:
                 status = "expired"
                 engine.reset()
             row.update(
-                **checks,
                 status=status,
                 chunk_planned_ns=chunk_start,
                 chunk_depth_ns=chunk_depth,
                 action_index=index,
                 queue_remaining=policy.count_queued_actions(),
                 candidate=actions[index].tolist(),
-                accepted_action=checks["limited_action"] if status == "valid" else None,
+                limited_action=limited_action,
                 deadline_ns=deadline,
                 dispatch_allowed=False,
                 previous_depth_ns=robot.previous.metrics["depth_ns"],
@@ -269,7 +306,6 @@ class PiperShadowStrategy(RolloutStrategy):
             self.log.write(row)
             if self.preview:
                 self.preview.update(sample, tcp[index:], self.log.fps)
-            engine.pump_query(obs)
             if time.monotonic() - last_report >= 5:
                 last_report = time.monotonic()
                 logger.info(

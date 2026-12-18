@@ -41,19 +41,11 @@ class _Archive:
 class PassiveLog:
     """Separate receive thread with bounded history. Never configure links or construct a driver."""
 
-    def __init__(
-        self,
-        root: Path,
-        interface: str,
-        offset: int,
-        *,
-        single_arm: bool = False,
-        stop_on_fault: bool = False,
-    ):
+    def __init__(self, root: Path, interface: str, offset: int, *, single_arm: bool = False):
         self.root, self.interface = root, interface
         self.single_arm = single_arm
         self.before = _link(interface, single_arm=single_arm)
-        self.decoder = Decoder(offset, interface, stop_on_fault=stop_on_fault)
+        self.decoder = Decoder(offset, interface)
         self.feedback = deque(maxlen=200)
         self.lock = threading.Lock()
         self.target_ns = None

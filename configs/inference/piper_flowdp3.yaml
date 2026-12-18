@@ -2,7 +2,6 @@ robot:
   type: piper_observer
   interface: can0
   workspace: data/runs/v03/workspace.json
-  protection_snapshot: data/inference/p02_protection.json
   output: data/inference
 policy:
   path: outputs/pick_place-D-J7-b80-inference/best_ema
@@ -18,6 +17,7 @@ inference:
   type: sync
 device: cuda
 fps: 10
+interactive: true
 tf32: false
 return_to_initial_position: false
 play_sounds: false

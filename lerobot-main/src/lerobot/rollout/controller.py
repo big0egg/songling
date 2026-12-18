@@ -166,6 +166,7 @@ class RolloutController:
                 f"restartable-run() contract (see RolloutStrategy in strategies/core.py)."
             )
         self._strategy = strategy
+        self._prediction_only = strategy.config.prediction_only
         self._ctx = ctx
         self._segment_stop = stop_event
         self._global_shutdown = stop_event.parent
@@ -188,7 +189,8 @@ class RolloutController:
 
         # Answers only leave the engine through pump_query(), called on the serve thread, so this
         # observer keeps the "events fire on the serve thread" guarantee.
-        ctx.policy.inference.set_answer_observer(self._on_query_answer)
+        if not self._prediction_only:
+            ctx.policy.inference.set_answer_observer(self._on_query_answer)
 
     # ------------------------------------------------------------------
     # Introspection
@@ -256,10 +258,11 @@ class RolloutController:
             # Last command wins: cancel a pending start().  Flag first, segment-stop second
             # (see the ordering note in _run_segment).
             self._start_requested.clear()
-            # Back to square one, so the sequencer stops too: it would overwrite the restored task.
-            self._ctx.policy.inference.stop_autosteer()
-            # Restore here, not later on the serve thread, so a following set_task() survives.
-            restored = self._ctx.policy.inference.set_task(self._initial_task)
+            restored = False
+            if not self._prediction_only:
+                # Restore here, not later on the serve thread, so a following set_task() survives.
+                self._ctx.policy.inference.stop_autosteer()
+                restored = self._ctx.policy.inference.set_task(self._initial_task)
             self._reset_requested.set()
             self._ctx.policy.inference.pause()
             self._segment_stop.set()
@@ -272,7 +275,8 @@ class RolloutController:
             if self._stopped.is_set():
                 return
             self._start_requested.clear()  # last command wins, see reset()
-            self._ctx.policy.inference.stop_autosteer()
+            if not self._prediction_only:
+                self._ctx.policy.inference.stop_autosteer()
             self._stop_requested.set()
             self._ctx.policy.inference.pause()
             self._segment_stop.set()
@@ -391,10 +395,17 @@ class RolloutController:
                     if starting:
                         self._run_segment()
                     continue
-                # Idle counterpart of the per-tick pump in the control loop: deliver an answer
-                # that landed just as the segment ended.
-                self._ctx.policy.inference.pump_query()
-                self._wake.wait(timeout=self._POLL_INTERVAL_S)
+                if self._prediction_only:
+                    try:
+                        self._strategy.on_idle(self._ctx)
+                    except Exception:
+                        self._strategy_failure_traceback = traceback.format_exc()
+                        continue
+                else:
+                    # Deliver an answer that landed just as the segment ended.
+                    self._ctx.policy.inference.pump_query()
+                # Live previews already wait for a fresh frame. Pump their local keys promptly.
+                self._wake.wait(timeout=0.01 if self._prediction_only else self._POLL_INTERVAL_S)
                 self._wake.clear()
         finally:
             # Latch before announcing, so an observer reacting to STOPPED sees a stopped controller.
@@ -432,7 +443,8 @@ class RolloutController:
             finally:
                 engine.pause()
                 try:
-                    self._strategy.hold_control_state(self._ctx.hardware)
+                    if not self._prediction_only:
+                        self._strategy.hold_control_state(self._ctx.hardware)
                 except Exception:
                     # A failed final hold must end the session, but must not hide
                     # the original strategy/I/O failure that prompted teardown.
@@ -444,15 +456,15 @@ class RolloutController:
             # lock, so a question either lands before this and is dropped, or is rejected outright.
             with self._control_lock:
                 self._running.clear()
-                # The sequencer cannot outlive the segment: its plan progress lives in the policy.
-                engine.stop_autosteer()
-                engine.drop_pending_query()
-                # Else the idle pump would announce a subtask after the sequencer ended; VQA stays.
-                engine.drop_ready_subtask_answers()
-                engine.report_cancelled_query()
-            # Deliver before a terminal /stop leaves the serve loop, including a
-            # claimed VQA whose model call has not returned yet.
-            engine.pump_query()
+                if not self._prediction_only:
+                    # Cancel planning with the segment, keeping ready VQA answers.
+                    engine.stop_autosteer()
+                    engine.drop_pending_query()
+                    engine.drop_ready_subtask_answers()
+                    engine.report_cancelled_query()
+            if not self._prediction_only:
+                # Deliver pending answers before a terminal /stop leaves the serve loop.
+                engine.pump_query()
         if engine.failed or self._strategy_failure_traceback is not None:
             return  # the serve loop emits the failure event and shuts down
         if not (
@@ -464,7 +476,10 @@ class RolloutController:
         """Pause inference and return the robot home (the task was restored by :meth:`reset`)."""
         self._emit(RolloutEvent.RESET_STARTED)
         self._ctx.policy.inference.pause()
-        if not self._ctx.hardware.initial_position:
+        if self._prediction_only:
+            self._strategy.reset_control_state()
+            self._emit(RolloutEvent.RESET_SKIPPED)
+        elif not self._ctx.hardware.initial_position:
             logger.warning("No initial position captured — skipping the return move")
             self._emit(RolloutEvent.RESET_SKIPPED)
         elif self._strategy.return_to_initial_position(self._ctx.hardware):

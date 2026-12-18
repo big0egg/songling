@@ -73,7 +73,8 @@ class RolloutStrategy(abc.ABC):
       at most save a partial tail episode when a segment ends;
     - keep state that must survive a segment on the instance, not in ``run()``
       locals (the ``CycleTimer`` is deliberately the other way round, see ``run()``);
-    - never bind keyboard/terminal listeners — stdin belongs to the command prompt;
+    - leave stdin to the command prompt. Local preview shortcuts can forward commands
+      through ``bind_interactive_commands``;
     - call ``engine.pump_query(obs_processed)`` once at the end of every tick, see
       ``run()``.
 
@@ -172,6 +173,14 @@ class RolloutStrategy(abc.ABC):
         if self._interpolator is not None:
             self._interpolator.reset()
         self._cached_obs_processed = None
+
+    def bind_interactive_commands(self, dispatch: Callable[[str], None]) -> None:
+        """Let an optional preview use the same command handler as the terminal."""
+        return None
+
+    def on_idle(self, ctx: RolloutContext) -> None:
+        """Refresh an optional preview on the controller thread between run segments."""
+        return None
 
     def hold_control_state(self, hw: HardwareContext) -> None:
         """Apply a segment-end hold on the control thread after background dispatch is revoked."""

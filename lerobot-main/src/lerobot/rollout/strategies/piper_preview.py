@@ -1,6 +1,7 @@
 """Four-panel shadow preview. Only display values are projected into screen coordinates."""
 
 from collections import deque
+from collections.abc import Callable
 
 import cv2
 import numpy as np
@@ -11,6 +12,7 @@ RED = (255, 96, 90)
 BLUE = (66, 157, 255)
 YELLOW = (255, 206, 73)
 W, H = 480, 360
+KEY_COMMANDS = {"space": "/start", "r": "/reset", "q": "/stop", "escape": "/stop", "h": "/help"}
 
 
 def label(image, text, x, y, color=INK, scale=0.49):
@@ -41,9 +43,9 @@ def _cloud(xyz, colors, center, current, past, future, yaw, status, vectors):
         panel[y[mask] + dy, x[mask] + dx] = colors[mask]
     if len(past) > 1:
         cv2.polylines(panel, [project(past)], False, YELLOW, 2, cv2.LINE_AA)
-    if status != "priming":
+    if future is not None and status != "priming":
         path = project(np.vstack([current, future]))
-        color = BLUE if status == "valid" else RED
+        color = RED if status == "expired" else BLUE
         cv2.polylines(panel, [path], False, color, 2, cv2.LINE_AA)
         for pt in path[1:]:
             cv2.circle(panel, tuple(pt), 4, color, -1, cv2.LINE_AA)
@@ -64,7 +66,7 @@ def render(sample, tcp, history, center, yaw, hz, scale, gpu):
     for i, values in enumerate((sample.xyz[:, 2] * 620 + 24, sample.vectors[:, 3] * 330)):
         colors = cv2.applyColorMap(np.clip(values, 0, 255).astype(np.uint8), cv2.COLORMAP_VIRIDIS)[:, 0, ::-1]
         frame[H : 2 * H, i * W : (i + 1) * W] = _cloud(
-            sample.xyz, colors, center, sample.state[12:15], history, tcp, yaw, m["status"], i == 1
+            sample.xyz, colors, center, sample.state[12:15], history, tcp, yaw, m.get("status"), i == 1
         )
     for x, y, title in (
         (0, 0, "RGB   /   D435i"),
@@ -76,10 +78,18 @@ def render(sample, tcp, history, center, yaw, hz, scale, gpu):
         label(frame, title, x + 12, y + 19)
     label(frame, "SHADOW   /   TX disabled", 12, 2 * H + 23, GREEN)
     for i, (txt, color) in enumerate(
-        [("TCP", GREEN), ("History", YELLOW), ("Predicted", BLUE), ("Blocked / late", RED)]
+        [("TCP", GREEN), ("History", YELLOW), ("Predicted", BLUE), ("Expired", RED)]
     ):
         label(frame, txt, 280 + 103 * i, 2 * H + 23, color)
     label(frame, "Arrows: rotate   Q: quit", 724, 2 * H + 23)
+    if tcp is None:
+        message = (
+            "Collecting two fresh frames"
+            if m.get("status") == "priming"
+            else "Ready    SPACE to start    /    H for help"
+        )
+        label(frame, message, 12, 2 * H + 53, GREEN)
+        return frame
     network = "queued" if m["network_ms"] is None else f"{m['network_ms']:.1f} ms"
     label(
         frame,
@@ -87,9 +97,63 @@ def render(sample, tcp, history, center, yaw, hz, scale, gpu):
         f"   Net {network}   Total {m['total_ms']:.1f} ms   {m['status'].upper()}",
         12,
         2 * H + 53,
-        INK if m["status"] == "valid" else RED,
+        RED if m["status"] == "expired" else INK,
     )
     return frame
+
+
+def _shortcut_panels():
+    """Draw once with FreeType. Some Linux Tk builds only have bitmap fonts."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    try:
+        font = ImageFont.truetype("NotoSansCJK-Regular.ttc", 15, index=2)
+        chinese = True
+    except OSError:
+        font = ImageFont.load_default(size=15)
+        chinese = False
+    keys = ("Space", "R", "H", "Left / Right", "Q / Esc")
+    names = (
+        ("开始", "重置", "帮助", "旋转", "退出") if chinese else ("Start", "Reset", "Help", "Rotate", "Exit")
+    )
+    bars = {}
+    for active in (False, True):
+        bar = Image.new("RGB", (2 * W, 46), "#101e2c")
+        draw = ImageDraw.Draw(bar)
+        color = BLUE if active else GREEN
+        states = ("等待开始", "推理中") if chinese else ("Ready", "Running")
+        draw.ellipse((16, 19, 24, 27), fill=color)
+        draw.text((33, 22), states[active], color, font, anchor="lm")
+        x = 130
+        for key, name in zip(keys, names, strict=True):
+            width = int(draw.textlength(key, font)) + 18
+            draw.rounded_rectangle((x, 10, x + width, 36), radius=5, fill="#263e55")
+            draw.text((x + width // 2, 22), key, "#f4f8fc", font, anchor="mm")
+            x += width + 8
+            draw.text((x, 22), name, INK, font, anchor="lm")
+            x += int(draw.textlength(name, font)) + 28
+        bars[active, True] = bar.copy()
+        hint = "单击画面激活按键" if chinese else "Click to focus"
+        draw.text((2 * W - 16, 22), hint, YELLOW, font, anchor="rm")
+        bars[active, False] = bar
+
+    panel = Image.new("RGB", (500, 232), "#101e2c")
+    draw = ImageDraw.Draw(panel)
+    draw.rectangle((0, 0, 499, 231), outline="#42607b")
+    title = "快捷键    /    只预测，不下发动作" if chinese else "Keyboard controls    /    TX disabled"
+    draw.text((24, 24), title, GREEN, font, anchor="lm")
+    entries = [
+        ("Space", "开始新一轮预测" if chinese else "Start a fresh run", "/start"),
+        ("R", "清空预测，返回等待，不回位" if chinese else "Clear predictions and wait", "/reset"),
+        ("Q / Esc", "保存日志并退出" if chinese else "Save logs and quit", "/stop"),
+        ("Left / Right", "旋转点云视角" if chinese else "Rotate point clouds", ""),
+        ("H", "收起帮助，推理不暂停" if chinese else "Hide help, keep running", "/help"),
+    ]
+    for y, (key, text, command) in enumerate(entries, 1):
+        draw.text((24, 32 + y * 34), key, YELLOW, font, anchor="lm")
+        draw.text((146, 32 + y * 34), text, INK, font, anchor="lm")
+        draw.text((476, 32 + y * 34), command, "#a5bed3", font, anchor="rm")
+    return bars, panel
 
 
 class ShadowPreview:
@@ -100,9 +164,14 @@ class ShadowPreview:
 
         self.window = tk.Tk()
         self.window.title("PiPER    |    FlowDP3    /    Live shadow")
-        self.window.protocol("WM_DELETE_WINDOW", shutdown.set)
-        for key in ("<Escape>", "q", "Q"):
-            self.window.bind(key, lambda _: shutdown.set())
+        self._shutdown = shutdown
+        self._dispatch: Callable[[str], None] | None = None
+        self._held: dict[str, str | None] = {}
+        self.window.protocol("WM_DELETE_WINDOW", self._stop)
+        self.window.bind("<Button-1>", lambda _: self.window.focus_set())
+        self.window.bind("<KeyPress>", self._press)
+        self.window.bind("<KeyRelease>", self._release)
+        self.window.bind("<FocusOut>", lambda _: self._clear_keys())
         self.window.bind("<Left>", lambda _: self.rotate(-0.15))
         self.window.bind("<Right>", lambda _: self.rotate(0.15))
         self.image = tk.Label(self.window, borderwidth=0)
@@ -113,24 +182,90 @@ class ShadowPreview:
         self.gpu = torch.cuda.get_device_name().replace("NVIDIA GeForce ", "").replace(" Laptop GPU", "")
         self.yaw = -0.55
 
+    def bind_commands(self, dispatch: Callable[[str], None]) -> None:
+        """Attach local shortcuts only when LeRobot has started an interactive session."""
+        import tkinter as tk
+
+        from PIL import ImageTk
+
+        self._dispatch = dispatch
+        bars, panel = _shortcut_panels()
+        self._bars = {state: ImageTk.PhotoImage(image) for state, image in bars.items()}
+        self._bar_state = (False, False)
+        self._bar = tk.Label(self.window, image=self._bars[self._bar_state], borderwidth=0)
+        self._bar.pack(before=self.image)
+        self._help_image = ImageTk.PhotoImage(panel)
+        self._help = tk.Label(self.image, image=self._help_image, borderwidth=0)
+
+    def _stop(self) -> None:
+        if self._dispatch is None:
+            self._shutdown.set()
+        else:
+            self._dispatch("/stop")
+
+    def _press(self, event) -> None:
+        key = event.keysym.lower()
+        if key not in KEY_COMMANDS or event.state & (0x04 | 0x08 | 0x40):  # Ctrl, Alt, Super
+            return
+        if key in self._held:
+            pending = self._held[key]
+            if pending is not None:
+                self.window.after_cancel(pending)
+                self._held[key] = None
+            return
+        self._held[key] = None
+        command = KEY_COMMANDS[key]
+        if command == "/stop":
+            self._stop()
+        elif self._dispatch is not None:
+            if command == "/help":
+                if self._help.winfo_manager():
+                    self._help.place_forget()
+                    return
+                self._help.place(relx=0.5, rely=0.5, anchor="center")
+            self._dispatch(command)
+
+    def _release(self, event) -> None:
+        # On X11 auto-repeat generates a release and another press in the same event batch.
+        key = event.keysym.lower()
+        if key in self._held and self._held[key] is None:
+            self._held[key] = self.window.after_idle(self._held.pop, key, None)
+
+    def _clear_keys(self) -> None:
+        for job in self._held.values():
+            if job is not None:
+                self.window.after_cancel(job)
+        self._held.clear()
+
+    def poll(self) -> None:
+        self.window.update()
+
     def rotate(self, angle):
         self.yaw += angle
 
     def update(self, sample, tcp, hz):
         from PIL import Image, ImageTk
 
-        if sample.state is None or tcp is None:
+        if self._dispatch is not None:
+            state = ("status" in sample.metrics, self.window.focus_get() is not None)
+            if state != self._bar_state:
+                self._bar.configure(image=self._bars[state])
+                self._bar_state = state
+        if sample.state is None:
             self.history.clear()
             frame = np.zeros((2 * H + 76, W * 2, 3), dtype=np.uint8)
             label(frame, sample.metrics.get("error", "Waiting for two observations"), 32, 100, RED)
         else:
-            if sample.metrics["status"] == "priming":
+            if tcp is None:
                 self.history.clear()
-            self.history.append(sample.state[12:15])
+            else:
+                self.history.append(sample.state[12:15])
             frame = render(sample, tcp, self.history, self.center, self.yaw, hz, self.scale, self.gpu)
         self.photo = ImageTk.PhotoImage(Image.fromarray(frame))
         self.image.configure(image=self.photo)
-        self.window.update()
+        self.poll()
 
     def close(self):
+        self._clear_keys()
+        self._dispatch = None
         self.window.destroy()

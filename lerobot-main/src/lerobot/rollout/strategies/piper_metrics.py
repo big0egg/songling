@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -29,20 +30,21 @@ METRICS = (
 
 def summarize(rows: list[dict], overwritten: int) -> dict:
     counts = Counter(r["status"] for r in rows)
-    measured = [r for r in rows if r["status"] in ("valid", "blocked", "expired")]
+    measured = [r for r in rows if r["status"] in ("valid", "expired")]
     refills = [r for r in measured if r.get("action_index", 0) == 0]
     refill_total = stats([r["total_ms"] for r in refills])
     latency = {key: stats([r[key] for r in measured if r[key] is not None]) for key in METRICS}
-    gaps = sum(
-        max(0, (b["planned_ns"] - a["planned_ns"]) // 100_000_000 - 1)
-        for a, b in zip(rows, rows[1:], strict=False)
-    )
-    seconds = (rows[-1]["planned_ns"] - rows[0]["planned_ns"]) / 1e9 if rows else 0
-    hz = (
-        (len(measured) - 1) * 1e9 / (measured[-1]["ready_ns"] - measured[0]["ready_ns"])
-        if len(measured) > 1
-        else 0
-    )
+    # Waiting between /start commands is neither a dropped frame nor inference time.
+    intervals = [
+        b["planned_ns"] - a["planned_ns"] for a, b in pairwise(rows) if a.get("segment") == b.get("segment")
+    ]
+    gaps = sum(max(0, delta // 100_000_000 - 1) for delta in intervals)
+    seconds = sum(intervals) / 1e9
+    active_s = seconds + (len(rows) - len(intervals)) / 10
+    ready = [
+        b["ready_ns"] - a["ready_ns"] for a, b in pairwise(measured) if a.get("segment") == b.get("segment")
+    ]
+    hz = len(ready) * 1e9 / sum(ready) if sum(ready) > 0 else 0
     return {
         "slots": len(rows) + gaps,
         "status": dict(counts),
@@ -54,9 +56,8 @@ def summarize(rows: list[dict], overwritten: int) -> dict:
         "span_s": seconds,
         "slot_hz": hz,
         "network_calls": len(refills),
-        "prediction_hz": len(refills) / (seconds + 0.1),
-        "on_time_hz": (counts["valid"] + counts["blocked"]) / (seconds + 0.1),
-        "limit_reasons": dict(Counter(reason for r in measured for reason in r.get("limit_reasons", []))),
+        "prediction_hz": len(refills) / active_s if active_s else 0,
+        "on_time_hz": counts["valid"] / active_s if active_s else 0,
         "refill_total_ms": refill_total,
         "latency_ms": latency,
         "p95_under_100ms": bool(refills and refill_total["p95"] < 100),
@@ -71,6 +72,7 @@ class ShadowLog:
     def __init__(self, robot, cfg, *, cuda_graphs: bool):
         self.root = robot.root
         self.started = None
+        self.segment = 0
         self.count = 0
         self.overwritten = 0
         _save(
@@ -93,29 +95,37 @@ class ShadowLog:
                 "ablation": cfg.policy.ablation,
                 "tf32": cfg.tf32,
                 "dispatch": False,
-                "protection": robot.protection.metadata,
+                "interactive": cfg.interactive,
+                "sdk_limits": robot.sdk_limits.metadata,
                 "single_arm": cfg.robot.single_arm,
             },
         )
         self.stream = (self.root / "predictions.jsonl").open("x", buffering=1)
 
     def begin(self, robot) -> None:
+        self.segment += 1
+        self.count = 0
         self.started = time.monotonic()
-        self.overwritten = robot.overwritten
+        self._overwrite_start = robot.overwritten
+
+    def end(self, robot) -> None:
+        self.overwritten += robot.overwritten - self._overwrite_start
 
     @property
     def fps(self) -> float:
         return self.count / max(0.1, time.monotonic() - self.started)
 
     def write(self, row: dict) -> None:
+        row["segment"] = self.segment
         self.stream.write(json.dumps(row, allow_nan=False) + "\n")
-        self.count += int(row["status"] in ("valid", "blocked", "expired"))
+        self.count += int(row["status"] in ("valid", "expired"))
 
     def finish(self, robot) -> None:
         self.stream.close()
         with (self.root / "predictions.jsonl").open() as f:
             rows = [json.loads(line) for line in f]
-        report = summarize(rows, robot.overwritten - self.overwritten)
+        report = summarize(rows, self.overwritten)
+        report["segments"] = self.segment
         report.update(link=robot.bus.counters, peak_vram_mib=torch.cuda.max_memory_allocated() / 2**20)
         _save(self.root / "summary.json", report)
         _save(self.root / "latency.json", report["latency_ms"])
@@ -133,7 +143,7 @@ class ShadowLog:
                 pa.table({k: [r.get(k) for r in rows] for k in keys}), self.root / "predictions.parquet"
             )
         if report["measured"]:
-            _plot(self.root, [r for r in rows if r["status"] in ("valid", "blocked", "expired")])
+            _plot(self.root, [r for r in rows if r["status"] in ("valid", "expired")])
 
 
 def _plot(root: Path, rows: list[dict]) -> None:
@@ -141,6 +151,7 @@ def _plot(root: Path, rows: list[dict]) -> None:
     import cv2
 
     t = np.array([(r["planned_ns"] - rows[0]["planned_ns"]) / 1e9 for r in rows])
+    breaks = np.flatnonzero(np.diff([r.get("segment", 1) for r in rows])) + 1
     x = (84 + 980 * t / max(0.1, t[-1])).astype(int)
     palette = [(255, 178, 95), (100, 227, 163), (215, 141, 233), (44, 199, 255), (91, 93, 241)]
 
@@ -159,10 +170,11 @@ def _plot(root: Path, rows: list[dict]) -> None:
         for i, (name, values) in enumerate(series.items()):
             label(name, 84 + i * 197, top - 15, palette[i])
             y = top + height * (high - np.asarray(values)) / (high - low)
-            points = np.column_stack((x, y))[np.isfinite(y)].astype(np.int32)
-            if len(points):
-                cv2.polylines(canvas, [points], False, palette[i], 2, cv2.LINE_AA)
-                cv2.circle(canvas, tuple(points[-1]), 2, palette[i], -1)
+            for part in np.split(np.column_stack((x, y)), breaks):
+                points = part[np.isfinite(part[:, 1])].astype(np.int32)
+                if len(points):
+                    cv2.polylines(canvas, [points], False, palette[i], 2, cv2.LINE_AA)
+                    cv2.circle(canvas, tuple(points[-1]), 2, palette[i], -1)
 
     latency = np.full((450, 1120, 3), (39, 26, 16), dtype=np.uint8)
     series = {

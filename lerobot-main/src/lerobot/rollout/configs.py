@@ -56,6 +56,8 @@ class RolloutStrategyConfig(draccus.ChoiceRegistry, abc.ABC):
     # Whether the strategy honours the restartable-run() contract that
     # ``--interactive=true`` requires (see ``RolloutStrategy``).
     supports_interactive: ClassVar[bool] = False
+    # Prediction-only sessions offer lifecycle commands and never hold or home a robot.
+    prediction_only: ClassVar[bool] = False
     # "none": any --dataset.* flag is rejected.  "optional": a dataset is created when
     # --dataset.* flags are given (``ctx.data.dataset`` may be None).  "required":
     # --dataset.repo_id is mandatory.
@@ -91,6 +93,8 @@ class RolloutStrategyConfig(draccus.ChoiceRegistry, abc.ABC):
 class PiperShadowStrategyConfig(RolloutStrategyConfig):
     """Live PiPER predictions with no motor dispatch or episode writes."""
 
+    supports_interactive: ClassVar[bool] = True
+    prediction_only: ClassVar[bool] = True
     task_id: int = 0
     visualize: bool = False
     warmup: int = 5

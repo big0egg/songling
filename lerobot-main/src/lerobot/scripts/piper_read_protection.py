@@ -1,4 +1,4 @@
-"""Separate P02 V3 preflight. Only the seven fixed parameter queries below can be transmitted."""
+"""Optional P02 V3 diagnostics. Only the seven fixed parameter queries below can be transmitted."""
 
 import argparse
 import json
@@ -82,8 +82,6 @@ def read_parameters(bus) -> dict:
 def main() -> None:
     import can
 
-    from lerobot.robots.piper.protection import validate_readback
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--interface", default="can0")
     parser.add_argument("--isolated-p02", action="store_true", required=True)
@@ -106,7 +104,6 @@ def main() -> None:
     tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     tmp.replace(args.out)
     print(json.dumps(report, indent=2))
-    validate_readback(report, args.interface)
 
 
 if __name__ == "__main__":
