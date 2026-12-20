@@ -293,8 +293,11 @@ def test_real_format_roundtrip(tmp_path, num_points):
         view = PiperTrainingView(
             dest, FlowDP3Config(action_key=key, num_points=num_points), repo_id=REPO_ID
         )
-        assert view[1]["action_is_pad"][2:].all()
-        assert not view[3]["action_is_pad"].any()
+        assert view[1]["action_is_pad"].tolist() == [False] + [True] * 15
+        assert not view[2]["action_is_pad"].any()
+        np.testing.assert_array_equal(view[2]["action"][0], data[2][key])
+        np.testing.assert_array_equal(view[2]["action"][-1], data[17][key])
+        assert view[3]["action_is_pad"].tolist() == [False] * 15 + [True]
     repaired = tmp_path / "repaired"
     rule = HoldRule("synthetic", 150, 0.1, 0.1, 0.3)
     result = export([raw], repaired, rule, synthetic=True)

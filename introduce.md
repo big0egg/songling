@@ -98,7 +98,7 @@ python -m lerobot.scripts.piper_replay --episodes data/runs/task_000_pick_place/
 
 用 `PiperTrainingView.from_task_id(0, config)` 读取任务 0 的默认导出目录。项目 `task_id` 随数据保存，LeRobot 根据任务描述在每份数据集内分配 `task_index`。单独导出任务 1 时，`task_id=1`、`task_index=0`。二者都不进入策略观测。
 
-每个任务按完整示教轨迹划分训练集、验证集。同一条示教切出的片段放在同一侧。每次输入最近两帧 `observation.state` 和所选组别的点云，监督窗口为 16 步。每组只选对应的动作列，归一化统计只用训练集计算。点云保持米制。
+每个任务按完整示教轨迹划分训练集、验证集。同一条示教切出的片段放在同一侧。只输入时刻 `t` 的 `observation.state` 和该帧点云，监督动作从 `t` 到 `t+15`。状态窗口为 `[B,1,23]`，点云为 `[B,1,N,C]`，合并后观测特征为 128 维。评估取预测和标签的前 8 步，首步均为 `t`。每组只选对应的动作列，归一化统计只用训练集计算。点云保持米制。
 
 ### 训练机准备与数据导出
 
@@ -113,7 +113,7 @@ export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 python scripts/check_backend.py --backend rocm
 ```
 
-**同一批示教只需导出一次，J7 和 E10 共用导出结果。** 下面的命令从 `data/task_000_pick_place/` 读取任务 0 的成功示教，转换为训练入口使用的 LeRobot v3 数据集，保存在 `data/datasets/task_000_pick_place/`。这里的 `--root data` 指原始任务目录的上一级。
+**同一批示教只需导出一次，J7 和 E10 共用导出结果。** 下面的命令从 `data/task_000_pick_place/` 读取任务 0 的成功示教，转换为训练入口使用的 LeRobot v3 数据集，保存在 `data/datasets/task_000_pick_place/`。这里的 `--root data` 指原始任务目录的上一级。若使用本项目默认的 `data/runs/task_000_pick_place/` 目录，请省略 `--root data`。
 
 导出时会回放 CAN 日志，核验标定、深度图和点云，生成 `action_joint` 和 `action_ee` 两列动作标签，并在缺失动作处切分连续片段。默认版本为 `v1_observed`。原始录制保持不变。若本批数据已有 `data/datasets/task_000_pick_place/meta/piper.json`，直接跳到训练，重复导出到已有目录会报错。
 
@@ -134,7 +134,7 @@ python -m lerobot.scripts.piper_replay --task_id 0 --root data --export
 | C | 基座 XYZ，3 维 | 自研关系编码器，内部计算到基座原点的距离 | 198,450 |
 | D | 相对 TCP 位移及距离，4 维 | 自研末端关系编码器 | 198,450 |
 
-A/C 读取 `observation.point_cloud`。B/D 使用 `observation.pointcloud_distance`，训练前按相同点序核对前三维等于 XYZ 减去同帧未归一化的 `state[12:15]`，第四维等于位移模长。普通编码器在第二层后拼接中心坐标与局部特征，经过 259→256 的全局 MLP，再做最大池化。缺少该层的旧 A/B 权重需要重新训练，旧 C/D 断点仍可恢复。
+A/C 读取 `observation.point_cloud`。B/D 使用 `observation.pointcloud_distance`，训练前按相同点序核对前三维等于 XYZ 减去同帧未归一化的 `state[12:15]`，第四维等于位移模长。普通编码器在第二层后拼接中心坐标与局部特征，经过 259→256 的全局 MLP，再做最大池化。**单帧版本只接受 `n_obs_steps=1`。** 原有双帧模型的 U-Net 条件层输入宽度从 384 改为 256，四组旧权重和断点都需要重新训练。可直接复用已有的示教和导出的数据集，训练脚本会重算统计量。
 
 以下示例在一张显卡上串行训练 A、B、C，每组 20 次更新，只记录本地指标。要同时重跑基线，两个命令都使用 `--groups A B C D`。E10 改用 `--action-key action_ee` 和 `E10` 目录。
 
@@ -198,9 +198,23 @@ python scripts/eval_flowdp3.py outputs/resume-demo/latest.pt --device cuda
 
 ## 3. 推理
 
-**第一版支持 P02 实时只预测。** [运行配置](configs/inference/piper_flowdp3.yaml)使用 LeRobot 的 `lerobot-rollout`、同步引擎和 [PiPER 只预测策略](lerobot-main/src/lerobot/rollout/strategies/piper_shadow.py)。相机与 CAN 只提供观测。程序不发动作、不使能、不自动回零，退出时释放设备并核对 CAN 收发计数。当前短训权重只用于联调。
+只看预测时使用下面的两份预览配置。真实下发使用单独的 [P02 执行配置和联测说明](#piper-execution)，默认关闭动作权限。
 
-### 单臂 P02 启动
+**P02 只预测，支持单帧 [Sync](configs/inference/piper_flowdp3.yaml) 和 [Guided RTC](configs/inference/piper_flowdp3_rtc.yaml)。** 两者共用 LeRobot 的 `lerobot-rollout` 和 [PiPER 只预测策略](lerobot-main/src/lerobot/rollout/strategies/piper_shadow.py)。相机与 CAN 只提供观测。程序不下发动作、不使能、不回零，退出时释放设备并核对 CAN 收发计数。
+
+### 准备新权重
+
+两份推理配置默认读取 `outputs/pick_place-D-J7-single/best_ema`。在第 2 节准备好数据集后，可以在训练机用下面的命令做 20 步联调。正式训练按实验计划指定步数和批大小。使用新目录，避免覆盖旧结果。
+
+```bash
+python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joint \
+  --device cuda --steps 20 --batch-size 80 --seed 42 --wandb-mode disabled \
+  --output outputs/pick_place-D-J7-single
+```
+
+将同一轮的 `run.json` 和完整 `best_ema/` 目录复制到 CUDA 机器，保留父子目录关系。其他输出目录可以通过 `--policy.path=实际目录/best_ema` 指定。训练、评估和推理机器使用同一版代码。旧双帧模型无法加载。
+
+### 单臂 P02 只预测启动
 
 仅在电脑与 **P02 单臂** 独立相连、确认没有其它控制程序时使用。先检查接口状态。普通模式允许控制器在总线上确认接收，应用层只运行接收程序。单臂只听时现场曾只收到重复的 `0x1C1`。关于确认位的区别，见 [CAN 只听模式说明](https://onlinedocs.microchip.com/oxy/GUID-E48B4A26-F201-4F0A-BCBA-16461582816A-en-US-4/GUID-155CE676-0DE6-40B0-971E-3D49FBFF13DC.html)。
 
@@ -219,9 +233,14 @@ sudo ip link set dev can0 type can bitrate 1000000 listen-only off &&
   ip -details -statistics link show dev can0
 ```
 
-使用下面的命令启动四画面预览。看到顶部的“等待开始”后，单击预览画面，按空格开始推理。每轮最多运行 60 秒，到时自动回到等待。省略 `--duration=60` 时每轮持续到手动结束或出现故障。
+选择下面一种命令启动四画面预览。看到顶部的“等待开始”后，单击预览画面，按空格开始推理。每轮最多运行 60 秒，到时自动回到等待。省略 `--duration=60` 时每轮持续到手动结束或出现故障。
 
 ```bash
+# Guided RTC
+lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
+    --robot.single_arm=true --duration=60
+
+# Sync 对照
 lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
     --robot.single_arm=true --duration=60
 ```
@@ -240,8 +259,8 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
 
 | 窗口按键 | 终端命令 | 只预测模式下的行为 |
 | --- | --- | --- |
-| 空格 | `/start` | 用本轮新采集的相邻双帧开始预测，每轮独立计时。运行中按空格不会重启或暂停 |
-| R | `/reset` | 结束本轮，清空动作队列和模型历史，返回等待。再次按空格开启新一轮，机械臂不回位 |
+| 空格 | `/start` | 用本轮首个有效单帧开始预测，每轮独立计时。运行中按空格不会重启或暂停 |
+| R | `/reset` | 结束本轮，清空动作队列并使后台未完成的旧结果失效，返回等待。再次按空格开启新一轮，机械臂不回位 |
 | Q 或 Esc | `/stop` | 结束整个会话，释放设备并保存汇总日志 |
 | H | `/help` | 在画面上展开或收起快捷键说明。显示帮助期间推理继续运行 |
 | ← 或 → | — | 旋转下方两幅点云图 |
@@ -252,11 +271,20 @@ PiPER 会话只注册这四条终端命令，不提供语言任务、问答或�
 
 ### 动作队列和 SDK 原生限幅
 
-沿用 LeRobot 的同步引擎和 Diffusion 策略的动作队列机制。FlowDP3 一次生成 16 步，保留 `[1:9]`。观测每 100 ms 更新一次，每次从队列取一个目标。连续有效时，8 步用完才重新推理，动作时隙为 10 Hz，网络约为 1.25 Hz。跳帧、缺失有效观测或动作过期会清空队列。下一次预测使用最新相邻双帧。没有额外的相邻动作平滑或连续性检查。
+采样器是唯一的 10 Hz 时钟。每个有效时隙最多取一个候选动作。跳帧、无效观测或当前步过期会清空队列，下一次预测从新观测开始。两种模式均使用单帧模型，一次预测 16 步。
+
+| 模式 | 预测和衔接 |
+|---|---|
+| Sync | 取 `[:, :8]` 入队，连续有效时每 8 个时隙重新推理一次，约 1.25 Hz |
+| Guided RTC | 后台线程保留完整 16 步。剩余 11 步时通常会触发下一轮，约每 5 个时隙更新一次。LeRobot 根据近期耗时可提前发起请求 |
+
+RTC 在消费当前动作前绑定该帧和剩余队列。用模型归一化空间的前 6 步作为引导范围，权重按 `EXP` 衰减，上限为 10。预计延迟由 LeRobot 动态估算，实际接入位置由原始采样时隙决定。例如源帧为 `t`，新结果在 `t+2` 时可用，就取新块的索引 2。已经由队列丢弃的前缀不会重复扣除。首个时隙没有旧候选可用，记录 `waiting`。队列耗尽记录 `starved`，整块过期记录 `expired_chunk`，两种情况都会清空旧队列并等待新的观测。
+
+RTC 当前只支持 D/J7。前缀引导在推理阶段计算动作梯度，保留原来的 FlowDP3 训练损失、10 步积分和从噪声到动作的时间方向。无需额外训练专用 RTC 模型。
 
 [SDK 限幅预览](lerobot-main/src/lerobot/robots/piper/protection.py) 在无 CAN 连接的 `piper_sdk 0.7.0a1` V3 实例上开启关节和夹爪限位。只做单位转换并调用与 [JointCtrl](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/interface/piper_interface_v2.py) 和 [GripperCtrl_V3](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/interface/piper_interface_v3.py) 相同的 SDK 限幅函数。每个越界分量截到对应边界，其余分量和后续队列保留。本机 SDK 将 J5 的 70° 限到 69.901°，夹爪宽度 70.98 mm 限到 70 mm。
 
-日志中 `actions` 保存整段原始预测，`candidate` 为当前原始目标，`limited_action` 为该步 SDK 限幅值。预览中的轨迹使用原始预测。`valid` 只说明该步计算完成且按时返回，不能据此判断它适合真机执行。`dispatch_allowed` 始终为 `false`。
+日志中 `actions` 保存整段原始预测，`candidate` 为当前原始目标，`limited_action` 为该步 SDK 限幅值。预览中的轨迹使用原始预测。`valid` 只说明该步计算完成且按时返回，不能据此判断它适合真机执行。只预测时 `dispatch_allowed` 始终为 `false`。
 
 速度限制和碰撞保护由机械臂控制器处理。只预测程序不会按 100 ms 位移自行判定超速，也不会因碰撞状态码单独退出或清空队列。程序不下发动作、保持或急停指令。2026-12-18 回读的 P02 六轴速度上限均为 3.00 rad/s，碰撞等级均为 3，回读结果只反映查询时的配置。
 
@@ -274,18 +302,19 @@ python -m lerobot.scripts.piper_read_protection --interface can0 --isolated-p02
 
 - `--strategy.visualize=false` 关闭窗口。四画面分别显示 RGB、原始 Z16 伪彩深度、基座系点云和 TCP 矢量点云。绿色为当前 TCP，黄色为历史，蓝色为从当前步开始的剩余预测。当前步超时时，剩余轨迹显示为红色。界面标出当前步序号，`queued` 表示本步直接取自队列。
 - `--policy.path=.../best_ema` 更换模型。保留上一级的 `run.json` 和同目录下的预处理、后处理及统计量。当前支持 FlowDP3 J7、23 维状态和 2048×4 矢量点云。启动会核对任务、标定、点数、动作顺序、权重与归一化参数。更换任务时同时设置 `--strategy.task_id`。
-- 现有 `Sampler` 从 30 Hz RGB-D 中选择 10 Hz 时隙，使用原有 P02 插值和点云算法。采集线程先配对相邻的两份有效观测，再交给容量为 1 的待推理队列。慢推理会覆盖未开始的工作，断帧后需重新凑齐相邻双帧。每步为 6 个关节目标角和夹爪宽度，单位 rad、m。
+- 现有 `Sampler` 从 30 Hz RGB-D 中选择 10 Hz 时隙，使用原有 P02 插值和点云算法。采集线程只保留一份最新待处理观测，出现时隙缺口时重置动作队列。每步为 6 个关节目标角和夹爪宽度，单位 rad、m。
 - 使用 CUDA FP32、10 步采样，默认预热 5 次。该显卡上短序列卷积使用原生 CUDA 更快，`--strategy.use_cudnn=true` 可复测 cuDNN。选项只作用于本次推理，浮点运算次序可能导致细微差异。
 - 同一会话的各轮共用 `data/inference/shadow_日期_时间/`。CAN 日志和接收时间包括等待时段。`predictions.jsonl` 只记录运行时隙，`segment` 从 1 开始区分各轮。退出时 `summary.json` 的 `segments` 记录启动轮数，频率、丢帧和队列覆盖统计排除轮间等待时间。另存 `latency.json`，有记录时导出 `predictions.parquet`，有预测时生成 `latency.png` 和 `trajectory.png`。长时间运行需留意日志占用的磁盘空间。
-- `slot_hz` 统计动作时隙处理频率，`prediction_hz` 统计网络调用频率。`total_ms` 从当前深度源时间算到该步反归一化、TCP 换算和 SDK 限幅完成，不含画面刷新和执行。达到当前帧 100 ms 时限或整组预测中该步的原始截止时间即标为 `expired`。
-- `network_ms` 由 CUDA Event 测量，已包含在 `engine_ms` 中。复用队列时为空。看新预测的端到端延迟时使用 `summary.json` 的 `refill_total_ms`，避免队列取值稀释网络耗时。统计包括超时样本，剔除预热和无效观测。`on_time_hz` 统计按时返回的动作频率，另查 `status`、`missing_slots` 和 `link.tx_delta`。
+- `slot_hz` 根据输出候选的时间间隔计算，`on_time_hz` 只统计按时返回的候选。`prediction_hz` 按首次取用的新预测块计数，预热和被重置丢弃的结果不计入。`total_ms` 从当前深度帧源时间计至当前候选的 TCP 换算和 SDK 限幅完成。超过当前帧 100 ms 时限或该步原始截止时间标为 `expired`。
+- `network_ms` 由 CUDA Event 测量，每块首次使用时记录。RTC 的 `engine_ms` 是本时隙请求和取队列的耗时，网络在后台运行。`summary.json` 的 `refill_total_ms` 在 RTC 中统计源深度帧到新块进入队列的延迟，在 Sync 中统计重新预测时的 `total_ms`。界面显示本轮最近 100 次补充队列的 P50、P95、P99。RTC 单次计算可跨多个时隙，同时查看 `queue_exhaustions`、`expired_slots`、`missing_slots` 和 `link.tx_delta`。
+- `inference_delay` 为本次引导使用的估计步数，`trimmed_steps` 为新块首次取用时实际跳过的步数。`chunk_planned_ns` 和 `chunk_depth_ns` 保留该块的源时隙及深度帧时间。
 
 ### GPU 点云与 FP32 CUDA Graphs
 
-随项目提供的 YAML 默认打开两项优化。命令和单臂接线要求保持不变，仍由 LeRobot 同步引擎触发每次预测。
+两份配置都默认开启 GPU 点云处理。Sync 还启用 FP32 CUDA Graphs。Guided RTC 需要动作梯度，启动检查会拒绝同时打开整网 CUDA Graphs。
 
 - `--strategy.gpu_geometry=true` 使用 PyTorch CUDA 做深度投影、裁剪和体素过滤，再由 Triton 完成最远点采样（FPS）。保留光栅顺序中的首点、体素排序和距离并列时的首索引。为了复现原始结果，质心和首点在 CPU 上计算，最终的 TCP 相对向量也沿用 NumPy。录制程序继续使用原有 CPU 实现。
-- `--strategy.cuda_graphs=true` 将 FlowDP3 D 的双帧编码和 10 步动作生成捕获为一张图。每次推理复制新的输入和噪声，保留 FP32、原有归一化及有限值和距离检查。检查在图外执行。预热和图捕获不计入稳态延迟。
+- `--strategy.cuda_graphs=true` 将 FlowDP3 D 的单帧编码和 10 步动作生成捕获为一张图。每次推理复制新的输入和噪声，保留 FP32、原有归一化及有限值和距离检查。检查在图外执行。预热和图捕获不计入稳态延迟。
 - 加速资源在连接硬件前初始化。Triton 缺失或内核初始化失败时可以回到 CPU，图捕获不可用时可以回到普通推理。检查启动日志和 `metadata.json` 中的 `gpu_geometry`、`cuda_graphs` 确认实际启用情况。体素候选点超过 8192 时仅 FPS 回到 CPU，日志标记为 `cuda_cpu_fps`，不会截断候选点。各路径使用次数见 `summary.json` 的 `geometry_backends`。
 
 在同一台单臂机器复测旧路径时使用以下命令。也可以只指定其中一个开关，分别测量两项优化。
@@ -296,7 +325,63 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
     --strategy.gpu_geometry=false --strategy.cuda_graphs=false
 ```
 
-### 2026-12-18 单臂实测（接入动作队列和 SDK 限幅前）
+<a id="piper-execution"></a>
+
+### P02 真机执行与下发联测
+
+[执行配置](configs/inference/piper_flowdp3_execute.yaml) 复用 LeRobot 的 `lerobot-rollout`、交互会话和 `send_next_action`。单帧 FlowDP3 D/J7 使用 Guided RTC，10 Hz 每个有效时隙最多发一步。正式路径由[执行策略](lerobot-main/src/lerobot/rollout/strategies/piper.py)把当步预测交给 [P02 驱动](lerobot-main/src/lerobot/robots/piper/follower.py)，不读取示教动作。
+
+#### 使用训练权重
+
+1. 先按上文验证只预测结果。执行入口要求完整的 `best_ema/`、上级 `run.json`、一致的任务、统计量和标定。在 `best_ema/evaluation.json` 中，训练步数 `step` 需为正整数，`val/action_mse` 需非负且有限。通过文件检查不能证明动作可安全执行。
+2. 仅在 P02 单臂独立接入、无其他控制程序、已核对起始姿态、运动范围和急停条件时，按上文配置普通模式的 1 Mbit/s CAN。程序不切换接口状态。默认 `allow_motion: false` 且 `gripper_effort: null`，直接启动会拒绝执行。正式启动的命令模板如下，夹爪力矩参数须按实物确认，SDK 单位为 0.001 N·m。
+
+   ```bash
+   lerobot-rollout --config_path=configs/inference/piper_flowdp3_execute.yaml \
+     --robot.allow_motion=true --robot.gripper_effort="${PIPER_GRIPPER_EFFORT:?请先确认并设置夹爪力矩参数}"
+   ```
+
+3. 连接、预热和等待阶段均不发送控制帧。**按空格或输入 `/start` 会启动真机执行。** 程序检查启动后的新观测，按需使能并核实六轴反馈，进入 CAN MOVE J，默认速度比例为 10%。关节和夹爪由 PiPER SDK V3 编码和限幅，程序不改写控制器速度上限或碰撞等级。
+4. R 结束本轮，Q 或 Esc 退出。发现控制器故障、外部控制指令、过期动作或发送失败时中止，已提交的帧无法撤回。**结束、断开或中止均不发送回位、失能、保持或急停指令。** 无法由此保证机械臂立即停止或保持原位，现场应保留独立急停手段。
+
+正式执行日志位于 `data/inference/execution_日期_时间/`。`submitted_ids` 逐帧记录提交进度，`sent_action` 从整组已提交的 SDK 报文解码。`response_ns`、`feedback_action` 和 `tracking_error` 取发送后的首组反馈。判断最终到位还需看后续反馈和控制器状态。
+
+#### 没有训练权重时验证下发链路
+
+[联测脚本](tests/test_piper_execution.py) 在内存初始化随机权重，运行点云、模型、RTC 和动作选择。它在驱动入口核对所选动作后，仅将 `task_000_pick_place/episode_000001` 的指定实测动作交给 SDK。遇到无效帧、缺帧或序列耗尽就停止。随机预测只记入日志。
+
+```bash
+conda activate lerobot-cuda
+cd /home/mecx/songling
+export PYTHONPATH="$PWD/lerobot-main/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+# 默认使用归档深度图和内存总线，不连接设备
+python tests/test_piper_execution.py --count 8
+python tests/test_piper_execution.py --gripper
+```
+
+- `--count 1/3/8` 从帧号 12 开始，只验证六轴。`--gripper` 单独使用帧号 60～65 的夹爪宽度。加 `--observe` 会读取实时相机和单臂反馈，核对 TX 增量为零。
+- `--live` 会连接真机并要求现场输入确认。关节测试默认要求起点与第 12 帧每轴相差不超过 1°，不会自动靠近。指定 `--start-deg` 时须给出六个已核实的起始角，每轴距第 12 帧不超过 6°，读数须在起始角和 SDK 限幅值构成的区间内，容差 0.5°。正常完成后确认到位，再下发一次限幅后的回位目标。异常中止不会自动回位。
+- 真机夹爪测试另需 `--effort`，要求六轴已使能并处于 CAN MOVE J，夹爪已接近首个宽度。它不发关节目标，不自动恢复夹爪宽度。
+- 空桌时若 8 mm 体素过滤后不足 2,048 点，可仅在此脚本加 `--empty-table`，用 7 mm 体素的临时工作区副本并重算标定 ID。保留 2,048 点要求，不改采集、训练或正式执行配置。
+- 对照 `predictions.jsonl` 中的 `candidate`、`source_frame`、`recorded_target` 和 `sent_action`。关节测试另有 `initial.json`、`return.json`、`settling.jsonl`。联测结果仅用于核对发送和反馈，无法衡量抓取成功率。
+
+<a id="single-frame-benchmark"></a>
+
+### 2026-12-20 单帧离线测量
+
+RTX 4060 Laptop GPU，完整 D/J7 网络，FP32，10 步积分，批大小 1。使用临时随机初始化权重和 `episode_000002` 归档帧。网络单项用已放在 GPU 的输入，固定噪声，预热 5 次后计 40 次。各项独立测量，单位为 ms。
+
+| 项目 | P50 | P95 | P99 |
+|---|---:|---:|---:|
+| GPU 点云，128 帧中去掉前 5 帧计时 | 2.54 | 2.63 | 2.66 |
+| Sync 普通推理 | 58.09 | 58.42 | 58.53 |
+| Sync CUDA Graphs | 51.48 | 51.53 | 51.54 |
+| RTC 无前缀 | 60.20 | 60.70 | 60.77 |
+| RTC 引导 6 步，估计延迟 2 步 | 110.95 | 111.56 | 111.64 |
+
+128 帧的 GPU 矢量点云与归档逐值一致。按 10 Hz 模拟 128 个时隙，首个时隙等待，随后 127 个时隙均取得时间对齐的候选。共使用 26 个预测块，首块跳过 1 步，其余 25 块各跳过 2 步。模拟时隙起点到队列更新的 P50/P95 为 125.21/126.12 ms。回放不含相机等待、实时 CAN、界面和机械臂执行，不能据此判断真机端到端延迟或抓取质量。
+
+### 2026-12-18 旧双帧模型单臂实测（历史记录）
 
 使用 P02、D435i、RTX 4060 Laptop GPU 和 PyTorch 2.9.1+cu128，加载 `outputs/pick_place-D-J7-b80-inference/best_ema`。各组使用 FP32 和 10 步采样。表中延迟单位为 ms，最后一列对应本机 `data/inference/` 下的目录。
 

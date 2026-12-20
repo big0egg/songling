@@ -1,7 +1,7 @@
 """Receive-only PiPER V3 cycle decoder, shared by the recorder and offline replay."""
 
 import gzip
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -70,7 +70,11 @@ class Decoder:
     def read(self, stream: TextIO) -> Iterator[Cycle]:
         from can import CanutilsLogReader
 
-        for frame in CanutilsLogReader(stream):
+        yield from self.frames(CanutilsLogReader(stream))
+
+    def frames(self, frames: Iterable) -> Iterator[Cycle]:
+        """Use the same hardware timestamps and complete-cycle checks on a live socket."""
+        for frame in frames:
             ns = self._time(frame)
             if self.first_ns is None:
                 self.first_ns = ns
@@ -86,7 +90,10 @@ class Decoder:
                 or frame.is_error_frame
                 or frame.is_fd
             ):
-                raise ValueError("unexpected channel/frame or regressing CAN clock")
+                raise ValueError(
+                    f"unexpected channel/frame or regressing CAN clock: ns={ns}, previous={self.last_ns}, "
+                    f"expected channel={self.channel}, frame={frame}"
+                )
             self.last_ns = ns
             key = frame.arbitration_id
             if key not in _FEEDBACK and key not in _TARGET:

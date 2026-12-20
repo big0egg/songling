@@ -149,7 +149,7 @@ class PiperTrainingView(Dataset):
 
 
 class PiperWindows(Dataset):
-    """No padding. Each window starts at observation t-1 and ends at action t+14."""
+    """No padding. One observation at t supervises actions t through t+15."""
 
     def __init__(self, data: dict[str, Tensor], starts: list[int]):
         self.data = data
@@ -157,7 +157,7 @@ class PiperWindows(Dataset):
 
     def fit_stats(self) -> dict[str, dict[str, Tensor]]:
         stats = {}
-        for key, width in ((STATE, 2), ("action", 16)):
+        for key, width in ((STATE, 1), ("action", 16)):
             rows = (torch.tensor(self.starts)[:, None] + torch.arange(width)).unique()
             values = self.data[key][rows]
             stats[key] = {"mean": values.mean(0), "std": values.std(0, correction=0).clamp_min(1e-6)}
@@ -169,5 +169,5 @@ class PiperWindows(Dataset):
     def __getitem__(self, index: int) -> dict[str, Tensor]:
         start = self.starts[index]
         return {
-            key: values[start : start + (16 if key == "action" else 2)] for key, values in self.data.items()
+            key: values[start : start + (16 if key == "action" else 1)] for key, values in self.data.items()
         } | {"action_is_pad": torch.zeros(16, dtype=torch.bool)}

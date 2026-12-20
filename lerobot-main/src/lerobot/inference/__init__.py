@@ -44,6 +44,7 @@ from .factory import (
     SyncInferenceConfig,
     create_inference_engine,
 )
+from .piper_rtc import PiperRTCInferenceEngine
 from .policy_runner import PolicyRunner
 from .prediction import ChunkPrediction, chunk_inference_context, predict_chunk
 from .rtc import RTCInferenceEngine, supports_rtc_inference, validate_local_chunk_policy
@@ -66,6 +67,7 @@ __all__ = [
     "InferenceEngineConfig",
     "InferenceRobot",
     "ObservationSnapshot",
+    "PiperRTCInferenceEngine",
     "PlannerReply",
     "PolicyCapabilities",
     "PolicyQuery",

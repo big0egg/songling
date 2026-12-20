@@ -28,7 +28,9 @@ def test_stats_count_each_used_training_frame_once():
     data = {STATE: values, "action": values}
     train = PiperWindows(data, [0, 1])
     assert train.fit_stats()["action"]["mean"].item() == 8
-    assert train.fit_stats()[STATE]["mean"].item() == 1
+    assert train.fit_stats()[STATE]["mean"].item() == 0.5
+    assert train[1][STATE].shape == (1, 1)
+    assert train[1][STATE].item() == train[1]["action"][0].item() == 1
     assert train[1]["action"][-1] == 16
     assert not train[1]["action_is_pad"].any()
 
@@ -41,8 +43,8 @@ def test_loss_sampling_and_restore(tmp_path, key, group):
         ablation=group, action_key=key, down_dims=(16, 32, 64), num_points=512
     )
     policy = get_policy_class(cfg.type)(cfg)
-    xyz = torch.randn(2, 2, 512, 3) * 0.05
-    state = torch.randn(2, 2, 23)
+    xyz = torch.randn(2, 1, 512, 3) * 0.05
+    state = torch.randn(2, 1, 23)
     delta = xyz - state[..., None, 12:15]
     cloud = (
         xyz
@@ -70,22 +72,20 @@ def test_loss_sampling_and_restore(tmp_path, key, group):
     assert not torch.equal(before, next(policy.cloud_encoder.parameters()))
     noise = torch.randn_like(batch["action"])
     chunk = policy.predict_action_chunk(batch, noise=noise)
-    assert chunk.shape == (2, 8, cfg.action_dim)
+    assert chunk.shape == (2, 16, cfg.action_dim)
     policy.save_pretrained(tmp_path)
     restored = type(policy).from_pretrained(tmp_path, strict=True)
     assert restored.config.pointcloud_contract == cfg.pointcloud_contract
     torch.testing.assert_close(restored.select_action(batch, noise=noise), chunk[:, 0])
     restored.reset()
     frame = {k: batch[k][:, 0] for k in cfg.input_features}
-    current = {k: batch[k][:, 1] for k in cfg.input_features}
-    restored.select_action(frame, noise=noise)
-    # Force a replan with the second observation, keeping the first in history.
-    restored.drop_queued_actions()
-    torch.testing.assert_close(
-        restored.select_action(current, noise=noise), chunk[:, 0]
-    )
+    torch.testing.assert_close(restored.select_action(frame, noise=noise), chunk[:, 0])
+    with pytest.raises(ValueError, match="expected finite"):
+        restored.predict_action_chunk(
+            {k: torch.stack([v, v], 1) for k, v in frame.items()}
+        )
     restored.reset()
-    assert not restored._previous
+    assert restored.count_queued_actions() == 0
 
 
 def test_paired_initialization_and_reference_sizes():
@@ -146,7 +146,7 @@ def test_c_uses_base_origin_and_d_uses_tcp():
 def test_padding_and_segment_edges():
     cfg = FlowDP3Config(down_dims=(8, 16, 32))
     model = get_policy_class(cfg.type)(cfg).model
-    obs = torch.randn(4, 256)
+    obs = torch.randn(4, 128)
     action = torch.randn(4, 16, 7)
     mask = torch.zeros(4, 16, dtype=torch.bool)
     mask[:, -3:] = True
@@ -161,3 +161,58 @@ def test_padding_and_segment_edges():
     torch.testing.assert_close(a, b)
     with pytest.raises(ValueError, match="no valid"):
         consistency_loss(model, cfg, obs, action, torch.ones_like(mask))
+
+
+def test_wrong_film_width_rejected_even_with_single_frame_config(tmp_path):
+    cfg = FlowDP3Config(down_dims=(8, 16, 32))
+    policy = get_policy_class(cfg.type)(cfg)
+    policy.save_pretrained(tmp_path)
+    path = tmp_path / "model.safetensors"
+    state = load_file(path)
+    key = next(k for k in state if k.endswith(".cond_encoder.1.weight"))
+    assert state[key].shape[1] == 256
+    state[key] = torch.zeros(state[key].shape[0], 384)
+    save_file(state, path)
+    with pytest.raises(ValueError, match="n_obs_steps=1"):
+        type(policy).from_pretrained(tmp_path, strict=False)
+
+
+def test_single_frame_paint_contracts(tmp_path):
+    from types import SimpleNamespace
+
+    from paint.action_flow import FlowTrace
+    from paint.tsne import extract_latest
+
+    cfg = FlowDP3Config(num_points=512, down_dims=(8, 16, 32))
+    policy = get_policy_class(cfg.type)(cfg).eval()
+    points = torch.zeros(1, 512, 4)
+    live = extract_latest(policy, {DISTANCE: points})
+    assert live.shape == (1, 64)
+    np.testing.assert_array_equal(
+        live, extract_latest(policy, {DISTANCE: points[:, None]})
+    )
+    with pytest.raises(ValueError):
+        extract_latest(policy, {DISTANCE: torch.stack([points, points], 1)})
+    frame = SimpleNamespace(
+        validate=lambda: None,
+        xyz=np.zeros((1, 3)),
+        origin=np.zeros(3),
+        reference="G",
+        meta={"frame_index": 0, "episode_id": "test", "calibration_id": "test"},
+    )
+    trace = FlowTrace()
+    actions = np.arange(160, dtype=float).reshape(16, 10)
+    for t in (0.01, 0.5, 1.0):
+        trace.record(t, t * actions)
+    path = tmp_path / "trace.npz"
+    options = {
+        "frame": frame,
+        "model_id": "test",
+        "action_key": ACTION_EE,
+        "decode": lambda x: x,
+    }
+    with pytest.raises(ValueError):
+        trace.save(path, prediction=actions[1:9], **options)
+    trace.save(path, prediction=actions[None], **options)
+    with np.load(path) as data:
+        np.testing.assert_array_equal(data["prediction"], actions[:8])

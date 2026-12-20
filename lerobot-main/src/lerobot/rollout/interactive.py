@@ -136,18 +136,22 @@ class InteractiveSession:
         self.controller = RolloutController(strategy, ctx, on_event=self._on_event)
         self._runtime = ctx.runtime
         self._prediction_only = strategy.config.prediction_only
+        self._lifecycle_only = strategy.config.lifecycle_only
         self._play_sounds = ctx.runtime.cfg.play_sounds
         self._listener = StdinCommandListener(self._handle_line, on_eof=self._handle_eof, stream=input_stream)
 
         # name -> (handler, argument hint, help line); /help and the banner render from this table.
         self._commands: dict[str, tuple[Callable[[InteractiveCommand], None], str, str]]
-        if self._prediction_only:
+        if self._lifecycle_only:
             self._commands = {
                 "start": (self._cmd_start, "", "start a fresh prediction run"),
                 "reset": (self._cmd_reset, "", "clear predictions and wait without moving the arm"),
                 "stop": (self._cmd_stop, "", "save the logs and exit"),
                 "help": (self._cmd_help, "", "show this help"),
             }
+            if not self._prediction_only:
+                self._commands["start"] = (self._cmd_start, "", "enable P02 and run the policy")
+                self._commands["reset"] = (self._cmd_reset, "", "end target dispatch without homing")
             strategy.bind_interactive_commands(self._handle_line)
             return
         self._commands = {
@@ -196,11 +200,19 @@ class InteractiveSession:
     # ------------------------------------------------------------------
 
     def _on_event(self, event: RolloutEvent, payload: QueryAnswer | None = None) -> None:
-        if self._prediction_only and event not in (RolloutEvent.ENGINE_FAILED, RolloutEvent.STRATEGY_FAILED):
+        if self._lifecycle_only and event not in (RolloutEvent.ENGINE_FAILED, RolloutEvent.STRATEGY_FAILED):
             if event is RolloutEvent.SEGMENT_STARTED:
-                self._print("Predicting (TX disabled). /reset to wait, /stop to exit.")
+                self._print(
+                    "Predicting (TX disabled). /reset to wait, /stop to exit."
+                    if self._prediction_only
+                    else "P02 control started. /reset ends dispatch, /stop exits."
+                )
             elif event in (RolloutEvent.SEGMENT_ENDED, RolloutEvent.RESET_SKIPPED):
-                self._print("Predictions cleared. Waiting for /start or /stop.")
+                self._print(
+                    "Predictions cleared. Waiting for /start or /stop."
+                    if self._prediction_only
+                    else "No further targets. Check the arm before /start."
+                )
             return
         if event is RolloutEvent.QUERY_ANSWERED and payload is not None:
             self._report_answer(payload)
@@ -412,6 +424,8 @@ class InteractiveSession:
     def _render_banner(self) -> str:
         if self._prediction_only:
             return f"Prediction only (TX disabled). Waiting for /start.\n{self._render_help()}"
+        if self._lifecycle_only:
+            return f"P02 LIVE CONTROL. /start permits motion.\n{self._render_help()}"
         return (
             f"{_BANNER_RULE}\n"
             "Interactive rollout session — the robot will NOT move until you type /start.\n"

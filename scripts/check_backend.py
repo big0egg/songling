@@ -15,9 +15,9 @@ def check_policy(config: FlowDP3Config, batch_size: int) -> None:
     torch.manual_seed(7)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    state = torch.randn(batch_size, 2, 23, device=device)
+    state = torch.randn(batch_size, 1, 23, device=device)
     state[..., 12:15] *= 0.05
-    xyz = torch.randn(batch_size, 2, config.num_points, 3, device=device) * 0.05
+    xyz = torch.randn(batch_size, 1, config.num_points, 3, device=device) * 0.05
     delta = xyz - state[..., None, 12:15]
     cloud = (
         xyz
@@ -53,7 +53,7 @@ def check_policy(config: FlowDP3Config, batch_size: int) -> None:
     policy.eval()
     with ema.average_parameters(policy):
         expected = policy.predict_action_chunk(batch, noise=noise)
-    if expected.shape != (batch_size, 8, config.action_dim):
+    if expected.shape != (batch_size, config.horizon, config.action_dim):
         raise RuntimeError("invalid action chunk")
     buffer = io.BytesIO()
     torch.save(ema.state_dict(), buffer)

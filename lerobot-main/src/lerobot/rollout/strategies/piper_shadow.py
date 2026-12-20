@@ -14,7 +14,7 @@ from safetensors.torch import load_file
 from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, DISTANCE, STATE_NAMES
 from lerobot.datasets.piper import load_task
 from lerobot.datasets.piper.synchronizer import PERIOD
-from lerobot.inference import SyncInferenceConfig
+from lerobot.inference import PiperRTCInferenceEngine, RTCInferenceConfig, SyncInferenceConfig
 from lerobot.policies import FlowDP3Config
 from lerobot.processor.piper_geometry.calibration import Workspace
 from lerobot.robots.piper import PiperObserverConfig
@@ -79,12 +79,15 @@ def _validate_statistics(folder: Path) -> None:
 
 def validate_shadow(cfg: RolloutConfig) -> tuple[Workspace, float]:
     """Called before any hardware, teleop or remote session is created."""
-    if not isinstance(cfg.robot, PiperObserverConfig) or not isinstance(
-        cfg.strategy, PiperShadowStrategyConfig
-    ):
+    if type(cfg.robot) is not PiperObserverConfig or type(cfg.strategy) is not PiperShadowStrategyConfig:
         raise ValueError("piper_observer and piper_shadow must be used together")
+    return validate_policy(cfg)
+
+
+def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
+    """Shared local FlowDP3 checkpoint and observation contract."""
     if (
-        not isinstance(cfg.inference, SyncInferenceConfig)
+        not isinstance(cfg.inference, (SyncInferenceConfig, RTCInferenceConfig))
         or cfg.teleop is not None
         or cfg.planner is not None
         or cfg.return_to_initial_position
@@ -93,7 +96,7 @@ def validate_shadow(cfg: RolloutConfig) -> tuple[Workspace, float]:
         or cfg.rename_map
     ):
         raise ValueError(
-            "shadow requires plain sync, no teleop/planner and --return_to_initial_position=false"
+            "shadow requires local sync or guided RTC, no teleop/planner and --return_to_initial_position=false"
         )
     if cfg.fps != 10 or cfg.strategy.warmup < 1 or not math.isfinite(cfg.duration) or cfg.duration < 0:
         raise ValueError("shadow requires 10 Hz, warmup >= 1 and duration >= 0")
@@ -108,9 +111,26 @@ def validate_shadow(cfg: RolloutConfig) -> tuple[Workspace, float]:
         or not policy.pretrained_path
     ):
         raise ValueError("expected a local FP32 FlowDP3 J7 checkpoint with 2048 vector points")
+    if isinstance(cfg.inference, RTCInferenceConfig):
+        rtc = cfg.inference.rtc
+        if (
+            not rtc.enabled
+            or rtc.mode != "guided"
+            or policy.ablation != "D"
+            or cfg.strategy.cuda_graphs
+            or not 0 < rtc.execution_horizon <= cfg.inference.queue_threshold < policy.horizon
+            or not math.isfinite(rtc.max_guidance_weight)
+        ):
+            raise ValueError(
+                "shadow requires guided D/J7 RTC, eager inference and 0 < prefix <= threshold < 16"
+            )
+    elif policy.rtc_config is not None and policy.rtc_config.enabled:
+        raise ValueError("Sync requires a policy without active RTC guidance")
     task, recording = load_task(cfg.strategy.task_id)
     folder = Path(policy.pretrained_path)
     run = json.loads((folder.parent / "run.json").read_text())
+    if run["policy"].get("n_obs_steps") != 1:
+        raise ValueError("PiPER requires a single-frame checkpoint trained with n_obs_steps=1")
     ws = Workspace(json.loads(cfg.robot.workspace.read_text()))
     ws.require_real()
     if ws.profile["calibration_id"] != run["calibration_id"] or ws.geometry.num_points != policy.num_points:
@@ -129,9 +149,9 @@ def validate_shadow(cfg: RolloutConfig) -> tuple[Workspace, float]:
 
 def decode_prediction(first, chunk, workspace: Workspace, index: int = 0) -> tuple[np.ndarray, np.ndarray]:
     if (
-        chunk.shape != (1, 8, 7)
+        chunk.shape not in ((1, 8, 7), (1, 16, 7))
         or first.shape != (7,)
-        or not 0 <= index < 8
+        or not 0 <= index < chunk.shape[1]
         or not torch.allclose(first, chunk[0, index])
     ):
         raise ValueError("unexpected action shape or engine action differs from the queued step")
@@ -143,9 +163,20 @@ def decode_prediction(first, chunk, workspace: Workspace, index: int = 0) -> tup
 
 
 class PiperShadowStrategy(RolloutStrategy):
+    execution = False
+
+    def _dispatch(self, ctx: RolloutContext, row: dict) -> None:
+        """The observer has no action channel."""
+
+    def _interrupt(self, reason: str) -> None:
+        if self.execution:
+            raise RuntimeError(f"P02 control interrupted by {reason}")
+
     def setup(self, ctx: RolloutContext) -> None:
         self.log = None
         self.preview = None
+        if isinstance(ctx.policy.inference, PiperRTCInferenceEngine):
+            ctx.policy.inference.configure_warmup(self.config.warmup)
         super().setup(ctx)
         robot = ctx.hardware.robot_wrapper.inner
         policy = ctx.policy.policy
@@ -163,7 +194,9 @@ class PiperShadowStrategy(RolloutStrategy):
             shutdown = ctx.runtime.shutdown_event
             # Window close / Q ends the whole session, even between two /start commands.
             self.preview = ShadowPreview(
-                shutdown.parent if isinstance(shutdown, LinkedEvent) else shutdown, robot.workspace.geometry
+                shutdown.parent if isinstance(shutdown, LinkedEvent) else shutdown,
+                robot.workspace.geometry,
+                execution=self.execution,
             )
         self.events = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
         policy.inference_events = self.events
@@ -176,14 +209,29 @@ class PiperShadowStrategy(RolloutStrategy):
                 raise RuntimeError(f"no valid observation: {robot.sample.metrics.get('error')}")
             ctx.hardware.robot_wrapper.get_observation()
         with torch.backends.cudnn.flags(enabled=self.config.use_cudnn, allow_tf32=False):
-            for _ in range(self.config.warmup):
-                policy.drop_queued_actions()
-                engine.get_action(robot.sample.inputs())
+            if isinstance(engine, PiperRTCInferenceEngine):
+                while not engine.ready:
+                    if time.monotonic() > deadline or ctx.runtime.shutdown_event.is_set():
+                        raise RuntimeError("RTC warmup interrupted or timed out")
+                    sample = robot.sample
+                    if sample.state is not None:
+                        engine.tick(sample.inputs(), sample.metrics["planned_ns"], sample.metrics["depth_ns"])
+                    ctx.hardware.robot_wrapper.get_observation()
+                if engine.failed:
+                    raise RuntimeError(engine.failure_traceback)
+            else:
+                for _ in range(self.config.warmup):
+                    policy.drop_queued_actions()
+                    engine.get_action(robot.sample.inputs())
         torch.cuda.synchronize()
         engine.reset()
         engine.pause()
         torch.cuda.reset_peak_memory_stats()
-        logger.info("Shadow ready, TX disabled. Logs in %s", robot.root)
+        logger.info(
+            "P02 ready, %s. Logs in %s",
+            "start permits motion" if self.execution else "TX disabled",
+            robot.root,
+        )
 
     def bind_interactive_commands(self, dispatch: Callable[[str], None]) -> None:
         if self.preview is not None:
@@ -211,6 +259,7 @@ class PiperShadowStrategy(RolloutStrategy):
                 self._predict(ctx)
         finally:
             self.log.end(robot)
+            engine.pause()
             engine.reset()
 
     def _predict(self, ctx: RolloutContext) -> None:
@@ -219,6 +268,7 @@ class PiperShadowStrategy(RolloutStrategy):
         robot = wrapper.inner
         cfg = ctx.runtime.cfg
         policy = ctx.policy.policy
+        rtc = isinstance(engine, PiperRTCInferenceEngine)
         last_slot = None
         chunk_start = None
         chunk_depth = None
@@ -240,34 +290,64 @@ class PiperShadowStrategy(RolloutStrategy):
             if row["planned_ns"] < start_ns:
                 continue  # Drop pending warmup samples from the measurement window.
             if last_slot is not None and row["planned_ns"] - last_slot != PERIOD:
+                self._interrupt("missing observation slot")
                 engine.reset()  # A superseded slot must never shift the remaining targets.
             last_slot = row["planned_ns"]
-            # Never condition the first draw on a frame from before /start.
-            if (
-                sample.state is None
-                or robot.previous is None
-                or robot.previous.metrics["planned_ns"] < start_ns
-                or robot.previous.metrics["depth_ns"] < start_ns
-            ):
+            row.update(inference_mode="rtc" if rtc else "sync", dispatch_allowed=False)
+            if robot.bus.failure is not None:
+                raise RuntimeError("P02 feedback fault during inference") from robot.bus.failure
+            if sample.state is None or row["depth_ns"] < start_ns:
                 engine.reset()
                 row.update(status="invalid" if sample.state is None else "priming")
                 self.log.write(row)
+                # Allow startup to find a first complete frame, never resume through
+                # a gap once any command was submitted.
+                if sample.state is None and (
+                    self.log.count or time.monotonic_ns() - start_ns > 2_000_000_000
+                ):
+                    self._interrupt(f"invalid observation: {row.get('error')}")
                 if self.preview:
                     self.preview.update(sample, None, self.log.fps)
                 continue
-            obs = sample.pair(robot.previous)
-            engine.notify_observation(obs)
+            obs = sample.inputs()
             start = time.monotonic_ns()
-            first = engine.get_action(obs)
+            if rtc:
+                result = engine.tick(obs, last_slot, row["depth_ns"])
+                if isinstance(result, str):
+                    if result != "waiting":
+                        engine.reset()
+                    row.update(status=result, queue_remaining=0)
+                    self.log.write(row)
+                    if result != "waiting":
+                        self._interrupt(result)
+                    if self.preview:
+                        self.preview.update(sample, None, self.log.fps)
+                    continue
+                first, chunk, index = result.action, result.actions, result.index
+                chunk_start, chunk_depth = result.source_ns, result.depth_ns
+                remaining, network_ms = result.remaining, result.network_ms
+                row.update(
+                    refill=result.refill,
+                    inference_start_ns=result.inference_start_ns,
+                    inference_delay=result.delay,
+                    trimmed_steps=index if result.refill else None,
+                    refill_ms=result.refill_ms if result.refill else None,
+                )
+            else:
+                engine.notify_observation(obs)
+                first = engine.get_action(obs)
+                index = policy.action_index
+                if index == 0:
+                    chunk_start, chunk_depth = last_slot, row["depth_ns"]
+                chunk = ctx.policy.postprocessor(policy.last_action_chunk)
+                remaining = policy.count_queued_actions()
+                network_ms = self.events[0].elapsed_time(self.events[1]) if index == 0 else None
+                row.update(refill=index == 0, inference_start_ns=start if index == 0 else None)
             inferred = time.monotonic_ns()
             if ctx.runtime.shutdown_event.is_set():
                 break
-            index = policy.action_index
-            if index == 0:
-                chunk_start, chunk_depth = last_slot, row["depth_ns"]
             if chunk_start is None or chunk_depth is None or chunk_start + index * PERIOD != last_slot:
                 raise RuntimeError("action queue out of sync with observation slots")
-            chunk = ctx.policy.postprocessor(policy.last_action_chunk)
             actions, tcp = decode_prediction(first, chunk, robot.workspace, index)
             limited_action = robot.sdk_limits.apply(actions[index])
             if robot.bus.failure is not None:
@@ -284,17 +364,15 @@ class PiperShadowStrategy(RolloutStrategy):
                 chunk_planned_ns=chunk_start,
                 chunk_depth_ns=chunk_depth,
                 action_index=index,
-                queue_remaining=policy.count_queued_actions(),
+                queue_remaining=remaining if status == "valid" else 0,
                 candidate=actions[index].tolist(),
                 limited_action=limited_action,
                 deadline_ns=deadline,
                 dispatch_allowed=False,
-                previous_depth_ns=robot.previous.metrics["depth_ns"],
-                previous_planned_ns=robot.previous.metrics["planned_ns"],
                 queue_ms=(start - row["observation_ready_ns"]) / 1e6,
-                inference_start_ns=start,
+                slot_start_ns=start,
                 ready_ns=ready,
-                network_ms=self.events[0].elapsed_time(self.events[1]) if index == 0 else None,
+                network_ms=network_ms,
                 engine_ms=(inferred - start) / 1e6,
                 check_ms=(ready - inferred) / 1e6,
                 total_ms=elapsed,
@@ -303,15 +381,26 @@ class PiperShadowStrategy(RolloutStrategy):
                 actions=actions.tolist(),
                 tcp=tcp.tolist(),
             )
-            self.log.write(row)
+            try:
+                if status == "valid":
+                    self._dispatch(ctx, row)
+                else:
+                    self._interrupt(status)
+            except Exception as exc:
+                row["dispatch_error"] = str(exc)
+                raise
+            finally:
+                self.log.write(row)
             if self.preview:
                 self.preview.update(sample, tcp[index:], self.log.fps)
             if time.monotonic() - last_report >= 5:
                 last_report = time.monotonic()
                 logger.info(
-                    "Shadow %.2f Hz | step %d/8 | geometry %.1f | engine %.1f | total %.1f ms | %s",
+                    "PiPER %s %.2f Hz | step %d/%d | geometry %.1f | engine %.1f | total %.1f ms | %s",
+                    row["inference_mode"],
                     self.log.fps,
                     index + 1,
+                    len(actions),
                     row["geometry_ms"],
                     row["engine_ms"],
                     elapsed,
@@ -323,10 +412,10 @@ class PiperShadowStrategy(RolloutStrategy):
         robot = ctx.hardware.robot_wrapper.inner
         try:
             try:
-                ctx.policy.policy.inference_events = None
-                ctx.policy.policy.inference_graph = None
                 if self._engine is not None:
                     self._engine.stop()
+                ctx.policy.policy.inference_events = None
+                ctx.policy.policy.inference_graph = None
             finally:
                 robot.disconnect()
         finally:

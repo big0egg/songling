@@ -56,7 +56,8 @@ class RolloutStrategyConfig(draccus.ChoiceRegistry, abc.ABC):
     # Whether the strategy honours the restartable-run() contract that
     # ``--interactive=true`` requires (see ``RolloutStrategy``).
     supports_interactive: ClassVar[bool] = False
-    # Prediction-only sessions offer lifecycle commands and never hold or home a robot.
+    # Local preview sessions own their idle loop and never request generic hold/home.
+    lifecycle_only: ClassVar[bool] = False
     prediction_only: ClassVar[bool] = False
     # "none": any --dataset.* flag is rejected.  "optional": a dataset is created when
     # --dataset.* flags are given (``ctx.data.dataset`` may be None).  "required":
@@ -94,6 +95,7 @@ class PiperShadowStrategyConfig(RolloutStrategyConfig):
     """Live PiPER predictions with no motor dispatch or episode writes."""
 
     supports_interactive: ClassVar[bool] = True
+    lifecycle_only: ClassVar[bool] = True
     prediction_only: ClassVar[bool] = True
     task_id: int = 0
     visualize: bool = False
@@ -101,6 +103,14 @@ class PiperShadowStrategyConfig(RolloutStrategyConfig):
     use_cudnn: bool = True
     gpu_geometry: bool = False
     cuda_graphs: bool = False
+
+
+@RolloutStrategyConfig.register_subclass("piper")
+@dataclass
+class PiperStrategyConfig(PiperShadowStrategyConfig):
+    """P02 control via the same slot-aligned FlowDP3 worker and preview."""
+
+    prediction_only: ClassVar[bool] = False
 
 
 @RolloutStrategyConfig.register_subclass("base")

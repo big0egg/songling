@@ -37,6 +37,7 @@ from lerobot.processor import PolicyProcessorPipeline
 from .base import InferenceEngine, InferenceRobot
 from .chunk_settings import chunk_settings
 from .contracts import ExecutionMode
+from .piper_rtc import PiperRTCInferenceEngine
 from .rtc import RTCInferenceEngine
 from .sync import SyncInferenceEngine
 
@@ -208,7 +209,12 @@ def create_inference_engine(
             robot_type=robot_wrapper.robot_type,
         )
     if isinstance(config, RTCInferenceConfig):
-        return RTCInferenceEngine(
+        engine_cls = (
+            PiperRTCInferenceEngine
+            if robot_wrapper.robot_type in ("piper_observer", "piper_follower")
+            else RTCInferenceEngine
+        )
+        return engine_cls(
             policy=policy,
             preprocessor=preprocessor,
             postprocessor=postprocessor,

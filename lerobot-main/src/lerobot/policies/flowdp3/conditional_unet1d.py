@@ -26,7 +26,7 @@ class ResidualBlock(nn.Module):
     def __init__(self, inp: int, out: int):
         super().__init__()
         self.blocks = nn.ModuleList([Conv1dBlock(inp, out), Conv1dBlock(out, out)])
-        self.cond_encoder = nn.Sequential(nn.Mish(), nn.Linear(128 + 256, out * 2))
+        self.cond_encoder = nn.Sequential(nn.Mish(), nn.Linear(128 + 128, out * 2))
         self.residual_conv = nn.Conv1d(inp, out, 1) if inp != out else nn.Identity()
 
     def forward(self, x: Tensor, cond: Tensor) -> Tensor:
@@ -44,7 +44,7 @@ class Resample(nn.Module):
 
 
 class ConditionalUnet1D(nn.Module):
-    """16-step action velocity field, conditioned on time and two S4 + point embeddings."""
+    """16-step action velocity field conditioned on time and one S4 + point embedding."""
 
     def __init__(self, action_dim: int, down_dims: tuple[int, ...]):
         super().__init__()

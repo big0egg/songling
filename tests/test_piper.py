@@ -131,10 +131,10 @@ def test_fps_preserves_original_sampling_order():
 
 def test_fixed_state_and_factory(tmp_path):
     cfg = draccus.decode(PreTrainedConfig, {"type": "flowdp3", "action_key": ACTION_EE})
-    assert cfg.observation_delta_indices == [
-        -1,
-        0,
-    ] and cfg.action_delta_indices == list(range(-1, 15))
+    assert cfg.observation_delta_indices == [0]
+    assert cfg.action_delta_indices == list(range(16))
+    with pytest.raises(ValueError, match="n_obs_steps=1"):
+        FlowDP3Config(n_obs_steps=2)
     assert cfg.input_features[STATE].shape == (23,) and cfg.action_dim == 10
     assert cfg.input_features[DISTANCE].shape == (2048, 4)
     legacy = FlowDP3Config(num_points=512)
@@ -184,11 +184,11 @@ def test_windows_do_not_cross_episodes(episodes, label, dim):
     }
     for start in (0, 3, 6):
         first, last = view[start], view[start + 2]
-        assert first[STATE + "_is_pad"].tolist() == [True, False]
-        torch.testing.assert_close(first[STATE][0], first[STATE][1])
-        assert first["action_is_pad"].tolist() == [True] + [False] * 3 + [True] * 12
-        assert last["action_is_pad"].tolist() == [False, False] + [True] * 14
-        torch.testing.assert_close(last["action"][-1], last["action"][1])
+        assert first[STATE + "_is_pad"].tolist() == [False]
+        assert first[STATE].shape == (1, 23)
+        assert first["action_is_pad"].tolist() == [False] * 3 + [True] * 13
+        assert last["action_is_pad"].tolist() == [False] + [True] * 15
+        torch.testing.assert_close(last["action"][-1], last["action"][0])
         assert last["action"].shape == (16, dim)
 
 
@@ -203,7 +203,7 @@ def test_encoder_contracts(episodes, variant):
     policy.validate_batch(inputs)
     with torch.no_grad():
         output = policy.encode_observation(inputs)
-    assert output.shape == (2, 256) and torch.isfinite(output).all()
+    assert output.shape == (2, 128) and torch.isfinite(output).all()
     torch.testing.assert_close(inputs[cfg.cloud_key], batch[cfg.cloud_key])
     torch.testing.assert_close(
         post(inputs["action"]), batch["action"], atol=1e-5, rtol=1e-5
@@ -212,4 +212,4 @@ def test_encoder_contracts(episodes, variant):
         policy.validate_batch(inputs | {"action": torch.zeros(2, 16, 10)})
     loss, _ = policy(inputs)
     assert torch.isfinite(loss)
-    assert policy.predict_action_chunk(inputs).shape == (2, 8, 7)
+    assert policy.predict_action_chunk(inputs).shape == (2, 16, 7)

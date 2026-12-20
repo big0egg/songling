@@ -3,6 +3,9 @@
 import torch
 from torch import Tensor, nn
 
+from lerobot.policies.common.flow_matching import FlowConvention, euler_integrate
+from lerobot.policies.rtc import RTCProcessor
+
 from .configuration_flowdp3 import FlowDP3Config
 
 
@@ -52,14 +55,55 @@ def consistency_loss(
 
 
 @torch.no_grad()
-def sample_actions(model: nn.Module, cfg: FlowDP3Config, cond: Tensor, noise: Tensor | None = None) -> Tensor:
+def sample_actions(
+    model: nn.Module,
+    cfg: FlowDP3Config,
+    cond: Tensor,
+    noise: Tensor | None = None,
+    *,
+    rtc_processor: RTCProcessor | None = None,
+    inference_delay: int = 0,
+    prefix: Tensor | None = None,
+) -> Tensor:
     """At reference sigma_var=0 the consistency solver is exactly the Euler update."""
     shape = (len(cond), cfg.horizon, cfg.action_dim)
     if noise is None:
         noise = torch.randn(shape, device=cond.device, dtype=cond.dtype)
     if noise.shape != shape:
         raise ValueError(f"noise must have shape {shape}")
-    x = integrate_actions(model, cfg, cond, noise)
+    if rtc_processor is None:
+        x = integrate_actions(model, cfg, cond, noise)
+    else:
+        if inference_delay < 0 or (prefix is None and inference_delay):
+            raise ValueError("RTC delay must be nonnegative and requires a continuation")
+        if prefix is not None and (
+            prefix.ndim not in (2, 3)
+            or prefix.shape[-1] != cfg.action_dim
+            or not 0 < prefix.shape[-2] <= cfg.horizon
+            or (prefix.shape[0] if prefix.ndim == 3 else 1) != len(cond)
+            or not torch.isfinite(prefix).all()
+        ):
+            raise ValueError("Invalid FlowDP3 RTC continuation")
+
+        def velocity(x_t: Tensor, time: Tensor) -> Tensor:
+            # RTC enables gradients in its callback. Include the velocity Jacobian
+            # in the correction by tracking the input before evaluating the U-Net.
+            if torch.is_grad_enabled():
+                x_t.requires_grad_(True)
+            return model(x_t, time * cfg.fm_time_scale, cond)
+
+        # Host schedule avoids synchronizing the accelerator for each RTC timestamp.
+        x = euler_integrate(
+            velocity,
+            noise,
+            convention=FlowConvention.NOISE_AT_ZERO,
+            time_grid=torch.linspace(cfg.fm_eps, 1, cfg.num_inference_steps + 1, device="cpu"),
+            rtc_processor=rtc_processor,
+            rtc_enabled=True,
+            inference_delay=inference_delay,
+            prev_chunk_left_over=prefix,
+            execution_horizon=rtc_processor.rtc_config.execution_horizon,
+        )
     if not torch.isfinite(x).all():
         raise FloatingPointError("nonfinite action prediction")
     return x

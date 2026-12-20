@@ -4,7 +4,7 @@ robot:
   workspace: data/runs/v03/workspace.json
   output: data/inference
 policy:
-  path: outputs/pick_place-D-J7-b80-inference/best_ema
+  path: outputs/pick_place-D-J7-single/best_ema
 strategy:
   type: piper_shadow
   task_id: 0

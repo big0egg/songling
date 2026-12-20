@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pyarrow.parquet as pq
 import pytest
+from lerobot.inference import SyncInferenceConfig
 from lerobot.rollout import InteractiveSession, LinkedEvent
 from lerobot.rollout.configs import PiperShadowStrategyConfig
 from lerobot.rollout.strategies.piper_metrics import METRICS, ShadowLog
@@ -187,12 +188,14 @@ def test_idle_preview_without_action_or_network_timings():
 def test_segment_log_excludes_waiting(tmp_path, segments):
     cfg = SimpleNamespace(
         strategy=PiperShadowStrategyConfig(),
+        inference=SyncInferenceConfig(),
         interactive=True,
         fps=10,
         tf32=False,
         robot=SimpleNamespace(interface="can0", single_arm=True),
         policy=SimpleNamespace(
             pretrained_path="model",
+            n_obs_steps=1,
             type="flowdp3",
             action_key="action_joint",
             ablation="D",

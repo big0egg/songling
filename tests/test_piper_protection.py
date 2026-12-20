@@ -117,7 +117,7 @@ def test_shadow_queue_on_sdk_clipping_expiry_gap_and_receiver_failure():
     policy = get_policy_class("flowdp3")(
         FlowDP3Config(num_points=512, down_dims=(16, 32, 64), num_inference_steps=1)
     ).eval()
-    chunk = torch.zeros(1, 8, 7)
+    chunk = torch.zeros(1, 16, 7)
     chunk[0, 1, 0] = (
         0.4  # Within J1 bounds, even though this exceeds 0.3 rad from feedback.
     )
@@ -154,14 +154,12 @@ def test_shadow_queue_on_sdk_clipping_expiry_gap_and_receiver_failure():
     def observe():
         nonlocal now
         slot = next(slots)
-        for attr, i in (("previous", slot - 1), ("sample", slot)):
-            t = i * period
-            obs = Observation(
-                {"planned_ns": t, "depth_ns": t, "observation_ready_ns": t},
-                state=np.array([0] * 6 + [3.1] + [0] * 16, np.float32),
-                vectors=np.zeros((512, 4), np.float32),
-            )
-            setattr(robot, attr, obs)
+        t = slot * period
+        robot.sample = Observation(
+            {"planned_ns": t, "depth_ns": t, "observation_ready_ns": t},
+            state=np.array([0] * 6 + [3.1] + [0] * 16, np.float32),
+            vectors=np.zeros((512, 4), np.float32),
+        )
         now = slot * period + (period if slot == 3 else 5_000_000)
         if slot == 7:
             robot.bus.failure = RuntimeError("receiver disconnected")

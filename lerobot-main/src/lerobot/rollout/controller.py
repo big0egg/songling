@@ -166,7 +166,7 @@ class RolloutController:
                 f"restartable-run() contract (see RolloutStrategy in strategies/core.py)."
             )
         self._strategy = strategy
-        self._prediction_only = strategy.config.prediction_only
+        self._lifecycle_only = strategy.config.lifecycle_only
         self._ctx = ctx
         self._segment_stop = stop_event
         self._global_shutdown = stop_event.parent
@@ -189,7 +189,7 @@ class RolloutController:
 
         # Answers only leave the engine through pump_query(), called on the serve thread, so this
         # observer keeps the "events fire on the serve thread" guarantee.
-        if not self._prediction_only:
+        if not self._lifecycle_only:
             ctx.policy.inference.set_answer_observer(self._on_query_answer)
 
     # ------------------------------------------------------------------
@@ -259,7 +259,7 @@ class RolloutController:
             # (see the ordering note in _run_segment).
             self._start_requested.clear()
             restored = False
-            if not self._prediction_only:
+            if not self._lifecycle_only:
                 # Restore here, not later on the serve thread, so a following set_task() survives.
                 self._ctx.policy.inference.stop_autosteer()
                 restored = self._ctx.policy.inference.set_task(self._initial_task)
@@ -275,7 +275,7 @@ class RolloutController:
             if self._stopped.is_set():
                 return
             self._start_requested.clear()  # last command wins, see reset()
-            if not self._prediction_only:
+            if not self._lifecycle_only:
                 self._ctx.policy.inference.stop_autosteer()
             self._stop_requested.set()
             self._ctx.policy.inference.pause()
@@ -395,7 +395,7 @@ class RolloutController:
                     if starting:
                         self._run_segment()
                     continue
-                if self._prediction_only:
+                if self._lifecycle_only:
                     try:
                         self._strategy.on_idle(self._ctx)
                     except Exception:
@@ -405,7 +405,7 @@ class RolloutController:
                     # Deliver an answer that landed just as the segment ended.
                     self._ctx.policy.inference.pump_query()
                 # Live previews already wait for a fresh frame. Pump their local keys promptly.
-                self._wake.wait(timeout=0.01 if self._prediction_only else self._POLL_INTERVAL_S)
+                self._wake.wait(timeout=0.01 if self._lifecycle_only else self._POLL_INTERVAL_S)
                 self._wake.clear()
         finally:
             # Latch before announcing, so an observer reacting to STOPPED sees a stopped controller.
@@ -443,7 +443,7 @@ class RolloutController:
             finally:
                 engine.pause()
                 try:
-                    if not self._prediction_only:
+                    if not self._lifecycle_only:
                         self._strategy.hold_control_state(self._ctx.hardware)
                 except Exception:
                     # A failed final hold must end the session, but must not hide
@@ -456,13 +456,13 @@ class RolloutController:
             # lock, so a question either lands before this and is dropped, or is rejected outright.
             with self._control_lock:
                 self._running.clear()
-                if not self._prediction_only:
+                if not self._lifecycle_only:
                     # Cancel planning with the segment, keeping ready VQA answers.
                     engine.stop_autosteer()
                     engine.drop_pending_query()
                     engine.drop_ready_subtask_answers()
                     engine.report_cancelled_query()
-            if not self._prediction_only:
+            if not self._lifecycle_only:
                 # Deliver pending answers before a terminal /stop leaves the serve loop.
                 engine.pump_query()
         if engine.failed or self._strategy_failure_traceback is not None:
@@ -476,7 +476,7 @@ class RolloutController:
         """Pause inference and return the robot home (the task was restored by :meth:`reset`)."""
         self._emit(RolloutEvent.RESET_STARTED)
         self._ctx.policy.inference.pause()
-        if self._prediction_only:
+        if self._lifecycle_only:
             self._strategy.reset_control_state()
             self._emit(RolloutEvent.RESET_SKIPPED)
         elif not self._ctx.hardware.initial_position:

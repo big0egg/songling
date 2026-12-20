@@ -61,10 +61,13 @@ class FlowTrace:
         if decoded.shape != (len(self.times), 16, dim):
             raise ValueError("逆变换不能改变动作块形状")
         predicted = array(prediction)
-        if predicted.shape == (1, 8, dim):
+        if predicted.ndim == 3 and predicted.shape[0] == 1:
             predicted = predicted[0]
-        if predicted.shape != (8, dim) or not np.allclose(decoded[-1, 1:9], predicted, rtol=0, atol=1e-5):
-            raise ValueError("最终物理动作 [1:9] 与同一次推理的 8 步输出不一致")
+        if predicted.shape not in ((8, dim), (16, dim)) or not np.allclose(
+            decoded[-1, : len(predicted)], predicted, rtol=0, atol=1e-5
+        ):
+            raise ValueError("最终物理动作与同一次推理从索引 0 开始的输出不一致")
+        predicted = predicted[:8]
         if action_key == "action_joint":
             if joint_to_tcp is None or frame.reference != "G":
                 raise ValueError("J7 需要对应的指尖工具变换和 P02 正运动学")
@@ -125,10 +128,10 @@ def main():
         or len(times) < 3
         or not np.all(np.diff(times) > 0)
         or data["positions"].shape != (len(times), 16, 3)
-        or not np.allclose(data["decoded"][-1, 1:9], data["prediction"], atol=1e-5, rtol=0)
+        or not np.allclose(data["decoded"][-1, :8], data["prediction"], atol=1e-5, rtol=0)
     ):
         parser.error("无效的采样记录或最终输出不一致")
-    path = data["positions"][:, 1:9]
+    path = data["positions"][:, :8]
     mid = 1 + int(np.argmin(np.abs(times[1:-1] - (times[0] + times[-1]) / 2)))
     ids = [0, mid, len(times) - 1]
     measured = data.get("measured_tcp", np.empty((0, 3)))

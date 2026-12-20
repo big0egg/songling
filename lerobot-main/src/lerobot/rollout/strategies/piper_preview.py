@@ -53,7 +53,7 @@ def _cloud(xyz, colors, center, current, past, future, yaw, status, vectors):
     return panel
 
 
-def render(sample, tcp, history, center, yaw, hz, scale, gpu):
+def render(sample, tcp, history, center, yaw, hz, scale, gpu, execution=False):
     rgb = sample.capture.snapshot.rgb
     depth = sample.capture.snapshot.depth
     z = depth.astype(np.float32) * scale
@@ -76,33 +76,52 @@ def render(sample, tcp, history, center, yaw, hz, scale, gpu):
     ):
         cv2.rectangle(frame, (x, y), (x + W - 1, y + 27), (15, 29, 43), -1)
         label(frame, title, x + 12, y + 19)
-    label(frame, "SHADOW   /   TX disabled", 12, 2 * H + 23, GREEN)
+    label(
+        frame,
+        "P02   /   LIVE CONTROL" if execution else "SHADOW   /   TX disabled",
+        12,
+        2 * H + 23,
+        RED if execution else GREEN,
+    )
     for i, (txt, color) in enumerate(
         [("TCP", GREEN), ("History", YELLOW), ("Predicted", BLUE), ("Expired", RED)]
     ):
         label(frame, txt, 280 + 103 * i, 2 * H + 23, color)
     label(frame, "Arrows: rotate   Q: quit", 724, 2 * H + 23)
     if tcp is None:
-        message = (
-            "Collecting two fresh frames"
-            if m.get("status") == "priming"
-            else "Ready    SPACE to start    /    H for help"
-        )
+        message = {
+            "priming": "Waiting for a fresh observation",
+            "waiting": "RTC    Waiting for a fresh prediction",
+            "starved": "RTC    Queue exhausted, restarting",
+            "expired_chunk": "RTC    Expired prediction, restarting",
+        }.get(m.get("status"), "Ready    SPACE to start    /    H for help")
         label(frame, message, 12, 2 * H + 53, GREEN)
         return frame
     network = "queued" if m["network_ms"] is None else f"{m['network_ms']:.1f} ms"
     label(
         frame,
-        f"{hz:.1f} Hz   Step {m.get('action_index', 0) + 1}/8   {gpu} {m['vram_mib']:.0f} MiB   XYZ {m['geometry_ms']:.1f} ms"
-        f"   Net {network}   Total {m['total_ms']:.1f} ms   {m['status'].upper()}",
+        f"{m['inference_mode'].upper()}  {hz:.1f} Hz   Step {m['action_index'] + 1}/{len(m['actions'])}"
+        f"   Queue {m['queue_remaining']}   Delay {m.get('inference_delay', '-')}   XYZ {m['geometry_ms']:.1f} ms"
+        f"   Net {network}   Slot {m['total_ms']:.1f} ms   {m['status'].upper()}",
         12,
-        2 * H + 53,
+        2 * H + 46,
         RED if m["status"] == "expired" else INK,
+    )
+    summary = m["recent_refill_ms"]
+    timing = "/".join(f"{summary[k]:.1f}" for k in ("p50", "p95", "p99")) if summary else "-"
+    label(
+        frame,
+        f"Refill {m['prediction_hz']:.1f} Hz   P50/95/99 {timing} ms    Expired {m['expired_slots']}"
+        f"   Empty {m['queue_exhaustions']}   {gpu} {m['vram_mib']:.0f} MiB",
+        12,
+        2 * H + 68,
+        INK,
+        scale=0.45,
     )
     return frame
 
 
-def _shortcut_panels():
+def _shortcut_panels(execution=False):
     """Draw once with FreeType. Some Linux Tk builds only have bitmap fonts."""
     from PIL import Image, ImageDraw, ImageFont
 
@@ -141,7 +160,9 @@ def _shortcut_panels():
     draw = ImageDraw.Draw(panel)
     draw.rectangle((0, 0, 499, 231), outline="#42607b")
     title = "快捷键    /    只预测，不下发动作" if chinese else "Keyboard controls    /    TX disabled"
-    draw.text((24, 24), title, GREEN, font, anchor="lm")
+    if execution:
+        title = "真机控制    /    空格可使机械臂运动" if chinese else "Live P02    /    Space permits motion"
+    draw.text((24, 24), title, RED if execution else GREEN, font, anchor="lm")
     entries = [
         ("Space", "开始新一轮预测" if chinese else "Start a fresh run", "/start"),
         ("R", "清空预测，返回等待，不回位" if chinese else "Clear predictions and wait", "/reset"),
@@ -157,13 +178,16 @@ def _shortcut_panels():
 
 
 class ShadowPreview:
-    def __init__(self, shutdown, geometry):
+    def __init__(self, shutdown, geometry, *, execution=False):
         import tkinter as tk
 
         import torch
 
         self.window = tk.Tk()
-        self.window.title("PiPER    |    FlowDP3    /    Live shadow")
+        self.execution = execution
+        self.window.title(
+            "PiPER    |    FlowDP3    /    " + ("P02 LIVE CONTROL" if execution else "Live shadow")
+        )
         self._shutdown = shutdown
         self._dispatch: Callable[[str], None] | None = None
         self._held: dict[str, str | None] = {}
@@ -189,7 +213,7 @@ class ShadowPreview:
         from PIL import ImageTk
 
         self._dispatch = dispatch
-        bars, panel = _shortcut_panels()
+        bars, panel = _shortcut_panels(self.execution)
         self._bars = {state: ImageTk.PhotoImage(image) for state, image in bars.items()}
         self._bar_state = (False, False)
         self._bar = tk.Label(self.window, image=self._bars[self._bar_state], borderwidth=0)
@@ -254,13 +278,15 @@ class ShadowPreview:
         if sample.state is None:
             self.history.clear()
             frame = np.zeros((2 * H + 76, W * 2, 3), dtype=np.uint8)
-            label(frame, sample.metrics.get("error", "Waiting for two observations"), 32, 100, RED)
+            label(frame, sample.metrics.get("error", "Waiting for a fresh observation"), 32, 100, RED)
         else:
             if tcp is None:
                 self.history.clear()
             else:
                 self.history.append(sample.state[12:15])
-            frame = render(sample, tcp, self.history, self.center, self.yaw, hz, self.scale, self.gpu)
+            frame = render(
+                sample, tcp, self.history, self.center, self.yaw, hz, self.scale, self.gpu, self.execution
+            )
         self.photo = ImageTk.PhotoImage(Image.fromarray(frame))
         self.image.configure(image=self.photo)
         self.poll()

@@ -27,16 +27,14 @@ def sample(slot, offset=0.0):
     )
 
 
-def test_only_adjacent_history_can_be_paired():
-    a, b, c = sample(0), sample(1, 1), sample(2, 2)
-    assert (c.pair(b)[STATE][:, 0] == [1, 2]).all()
-    with pytest.raises(ValueError, match="non-consecutive"):
-        c.pair(a)
+def test_observation_is_one_current_frame():
+    obs = sample(2, 2).inputs()
+    assert obs[STATE].shape == (23,) and obs[DISTANCE].shape == (512, 4)
     with pytest.raises(ValueError, match="incomplete"):
-        b.pair(Observation({"planned_ns": 0}))
+        Observation({"planned_ns": 0}).inputs()
 
 
-def test_sync_engine_reuses_one_draw_and_real_history():
+def test_sync_engine_uses_one_draw_per_eight_steps():
     cfg = FlowDP3Config(num_points=512, down_dims=(16, 32, 64), num_inference_steps=1)
     policy = get_policy_class("flowdp3")(cfg).eval()
     stats = {
@@ -55,7 +53,7 @@ def test_sync_engine_reuses_one_draw_and_real_history():
         "piper_observer",
     )
     engine.reset()
-    obs = sample(1, 1).pair(sample(0))
+    obs = sample(1, 1).inputs()
     with torch.inference_mode():
         torch.manual_seed(23)
         first = engine.get_action(obs)
@@ -64,7 +62,7 @@ def test_sync_engine_reuses_one_draw_and_real_history():
         inputs = pre(
             {k: torch.from_numpy(obs[k]).unsqueeze(0) for k in (STATE, DISTANCE)}
         )
-        expected = post(policy.predict_action_chunk(inputs))
+        expected = post(policy.predict_action_chunk(inputs)[:, :8])
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(first, actual[0, 0])
     workspace = SimpleNamespace(target_pose=lambda q: q)
@@ -74,21 +72,17 @@ def test_sync_engine_reuses_one_draw_and_real_history():
         decode_prediction(first + 1, actual, workspace)
     with torch.inference_mode():
         for i in range(1, 8):
-            obs = sample(i + 1, i + 1).pair(sample(i, i))
+            obs = sample(i + 1, i + 1).inputs()
             step = engine.get_action(obs)
             assert policy.action_index == i and policy.count_queued_actions() == 7 - i
             torch.testing.assert_close(step, actual[0, i])
             decode_prediction(step, actual, workspace, i)
         old_chunk = policy.last_action_chunk
-        engine.get_action(sample(9, 9).pair(sample(8, 8)))
+        engine.get_action(sample(9, 9).inputs())
         assert policy.action_index == 0 and policy.count_queued_actions() == 7
         assert policy.last_action_chunk is not old_chunk
     engine.reset()
-    assert (
-        policy.last_action_chunk is None
-        and not policy._previous
-        and not policy.count_queued_actions()
-    )
+    assert policy.last_action_chunk is None and not policy.count_queued_actions()
 
 
 def test_checkpoint_rejects_mismatched_action_statistics(tmp_path):

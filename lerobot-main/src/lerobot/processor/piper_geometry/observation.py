@@ -9,7 +9,7 @@ import numpy as np
 from lerobot.cameras.realsense.rgbd_stream import Capture
 from lerobot.common.piper import DISTANCE, STATE
 from lerobot.datasets.piper.real_recorder import check_geometry
-from lerobot.datasets.piper.synchronizer import PERIOD, sample_feedback
+from lerobot.datasets.piper.synchronizer import sample_feedback
 
 if TYPE_CHECKING:
     from lerobot.robots.piper.stream import Cycle
@@ -30,12 +30,6 @@ class Observation:
         if self.state is None or self.vectors is None:
             raise ValueError("incomplete observation")
         return {STATE: self.state, DISTANCE: self.vectors}
-
-    def pair(self, previous: "Observation") -> dict[str, np.ndarray]:
-        if self.metrics["planned_ns"] - previous.metrics["planned_ns"] != PERIOD:
-            raise ValueError("non-consecutive PiPER observations")
-        before = previous.inputs()
-        return {key: np.stack((before[key], value)) for key, value in self.inputs().items()}
 
 
 def build_observation(

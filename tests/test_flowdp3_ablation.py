@@ -140,18 +140,15 @@ def test_sweep_resume_and_summary(
         summarize_ablation.summarize(folder, ["A", "C"], 42)
 
     if label == "J7":
-        # Simulate the original run schema to exercise strict D checkpoint recovery.
+        # The old D run cannot resume with single-frame FiLM weights.
         legacy = tmp_path / "legacy"
         run(legacy, "--groups", "D", "--stop-after", "1")
         checkpoint = legacy / "pick_place/J7/D/seed_42/latest.pt"
         saved = torch.load(checkpoint, weights_only=True)
-        for key in ("pointcloud", "encoder_seed", "encoder_parameters", "val_every"):
-            del saved["run"][key]
+        saved["run"]["policy"]["n_obs_steps"] = 2
         torch.save(saved, checkpoint)
-        run(legacy, "--resume", "--groups", "D")
-        result = torch.load(checkpoint, weights_only=True)
-        baseline = torch.load(folder / "D/seed_42/latest.pt", weights_only=True)
-        torch.testing.assert_close(result["ema"], baseline["ema"], atol=0, rtol=0)
+        with pytest.raises(ValueError, match="n_obs_steps=1"):
+            run(legacy, "--resume", "--groups", "D")
 
 
 def test_checkpoint_contract(monkeypatch):
@@ -159,10 +156,11 @@ def test_checkpoint_contract(monkeypatch):
     from eval_flowdp3 import validate_pointcloud
 
     cfg = FlowDP3Config(ablation="D")
-    validate_pointcloud({}, cfg)
-    with pytest.raises(ValueError, match="Legacy"):
-        validate_pointcloud({}, FlowDP3Config(ablation="B"))
+    run = {"policy": {"n_obs_steps": 1}, "pointcloud": cfg.pointcloud_contract}
+    validate_pointcloud(run, cfg)
+    with pytest.raises(ValueError, match="n_obs_steps"):
+        validate_pointcloud({"policy": {}}, cfg)
     with pytest.raises(ValueError, match="version"):
         validate_pointcloud(
-            {"pointcloud": FlowDP3Config(ablation="C").pointcloud_contract}, cfg
+            run | {"pointcloud": FlowDP3Config(ablation="C").pointcloud_contract}, cfg
         )

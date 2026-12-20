@@ -123,6 +123,7 @@ def train(a, *, skip_completed=False):
             )
         params[key] = getattr(a, key)
     cfg = FlowDP3Config(device=a.device, **params)
+    params["n_obs_steps"] = cfg.n_obs_steps
     view = PiperTrainingView.from_task_id(a.task_id, cfg, datasets_root=a.datasets_root)
     training, validation = view.split_windows(set(a.val_recordings))
     stats = training.fit_stats()
@@ -181,16 +182,6 @@ def train(a, *, skip_completed=False):
     if a.resume:
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
         validate_pointcloud(saved["run"], cfg)
-        if "pointcloud" not in saved["run"]:
-            # Existing C/D runs predate these metadata fields. Retain their original
-            # run identity and restore the exact saved weights and RNG states below.
-            for key in (
-                "pointcloud",
-                "encoder_seed",
-                "encoder_parameters",
-                "val_every",
-            ):
-                run.pop(key)
         if saved["run"] != run:
             raise ValueError("checkpoint dataset, model or training settings differ")
         if skip_completed and saved["step"] == stop == saved["ema"]["num_updates"]:

@@ -39,6 +39,10 @@ def create_strategy(config: RolloutStrategyConfig) -> RolloutStrategy:
     convention shared with the robot, camera and teleoperator factories, so a
     third-party strategy needs no edit here.
     """
+    if config.type == "piper":
+        from .piper import PiperStrategy
+
+        return PiperStrategy(config)
     if config.type == "piper_shadow":
         from .piper_shadow import PiperShadowStrategy
 

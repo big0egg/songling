@@ -46,12 +46,12 @@ def verify(root: Path, task: MockTask, frames: int) -> None:
     for cfg in task.policies:
         view = PiperTrainingView(root, cfg)
         batch = next(iter(DataLoader(view, batch_size=2, shuffle=False)))
-        torch.testing.assert_close(batch["action"][0, 1], data[0][cfg.action_key])
+        torch.testing.assert_close(batch["action"][0, 0], data[0][cfg.action_key])
         if frames >= cfg.horizon:
-            if batch["action_is_pad"][1].any():
+            if batch["action_is_pad"][0].any():
                 raise ValueError("unexpected padding within a full action window")
             torch.testing.assert_close(
-                batch["action"][1], torch.stack([data[i][cfg.action_key] for i in range(cfg.horizon)])
+                batch["action"][0], torch.stack([data[i][cfg.action_key] for i in range(cfg.horizon)])
             )
         pre, post = make_pre_post_processors(cfg, dataset_stats=view.stats)
         model = make_policy(cfg, ds_meta=view.meta).eval()
@@ -61,7 +61,7 @@ def verify(root: Path, task: MockTask, frames: int) -> None:
             torch.testing.assert_close(inputs[cfg.cloud_key].cpu(), batch[cfg.cloud_key])
             torch.testing.assert_close(post(inputs["action"]), batch["action"], atol=1e-5, rtol=1e-5)
             encoded = model.encode_observation(inputs)
-            if encoded.shape != (2, 256) or not torch.isfinite(encoded).all():
+            if encoded.shape != (2, 128) or not torch.isfinite(encoded).all():
                 raise ValueError("unexpected encoder output")
         print(
             f"PASS  {cfg.action_key} [{cfg.action_dim}] | {cfg.ablation} | action {tuple(batch['action'].shape)} | features {tuple(encoded.shape)}"

@@ -14,12 +14,11 @@ from torch.utils.data import DataLoader, Subset
 
 
 def validate_pointcloud(run: dict, cfg: FlowDP3Config) -> None:
-    if "pointcloud" not in run:
-        if cfg.encoder_type == "pointnetpp":
-            raise ValueError(
-                "Legacy A/B checkpoint lacks the global_mlp. Retrain SSG v2."
-            )
-    elif run["pointcloud"] != cfg.pointcloud_contract:
+    if run.get("policy", {}).get("n_obs_steps") != 1:
+        raise ValueError(
+            "Expected a single-frame FlowDP3 run with n_obs_steps=1. Retrain this checkpoint."
+        )
+    if run.get("pointcloud") != cfg.pointcloud_contract:
         raise ValueError(
             "checkpoint point cloud representation or encoder version differs"
         )
@@ -106,12 +105,13 @@ def evaluate(policy, pre, post, validation, workspace, run, plot):
         for batch in loader:
             inputs = pre(batch)
             loss, _ = policy(inputs)
-            chunk = policy.predict_action_chunk(inputs)
+            steps = policy.config.n_action_steps
+            chunk = policy.predict_action_chunk(inputs)[:, :steps]
             n = len(chunk)
             loss_sum += loss.item() * n
-            mse_sum += (chunk - inputs["action"][:, 1:9]).square().mean().item() * n
+            mse_sum += (chunk - inputs["action"][:, :steps]).square().mean().item() * n
             predictions.append(post(chunk).cpu())
-            targets.append(batch["action"][:, 1:9].cpu())
+            targets.append(batch["action"][:, :steps].cpu())
     pred, truth = torch.cat(predictions), torch.cat(targets)
     metrics, pos, target_pos = physical_metrics(pred, truth, workspace)
     plot_actions(plot, pred, truth, pos, target_pos)

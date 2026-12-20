@@ -498,8 +498,13 @@ def build_rollout_context(
     fails fast without touching the robot. A missing policy configuration raises
     ``ValueError`` before any policy access.
     """
-    shadow = cfg.strategy.type == "piper_shadow"
-    if shadow or getattr(cfg.robot, "type", None) == "piper_observer":
+    robot_type = getattr(cfg.robot, "type", None)
+    piper = cfg.strategy.type in ("piper", "piper_shadow")
+    if cfg.strategy.type == "piper" or robot_type == "piper_follower":
+        from .strategies.piper import validate_execution
+
+        workspace, tolerance_ms = validate_execution(cfg)
+    elif piper or robot_type == "piper_observer":
         from .strategies.piper_shadow import validate_shadow
 
         workspace, tolerance_ms = validate_shadow(cfg)
@@ -532,7 +537,7 @@ def build_rollout_context(
             "Please use `cpu` or `cuda` backend."
         )
 
-    if shadow:
+    if piper:
         policy = get_policy_class(policy_config.type).from_pretrained(
             policy_config.pretrained_path, config=policy_config, strict=True, local_files_only=True
         )
@@ -576,7 +581,7 @@ def build_rollout_context(
     )
     robot_wrapper, teleop = _prepare_rollout_devices(cfg, processors=processors)
     robot = robot_wrapper.inner
-    if shadow:
+    if piper:
         robot.workspace = workspace
         robot.tolerance_ms = tolerance_ms
     dataset: LeRobotDataset | None = None
@@ -585,7 +590,7 @@ def build_rollout_context(
     try:
         # Retain position and base-velocity channels for mobile manipulators, plus cameras.
         # Keep every state and action component of a sim robot, whatever its name.
-        keep_all = isinstance(robot, SimRobot) or shadow
+        keep_all = isinstance(robot, SimRobot) or piper
         all_obs_features = robot.observation_features
         observation_features_hw: dict[str, type | tuple] = {
             k: v
@@ -609,9 +614,9 @@ def build_rollout_context(
             use_videos=cfg.dataset.video if cfg.dataset else True,
         )
         hw_features = hw_to_dataset_features(observation_features_hw, "observation")
-        if shadow:
-            # The cloud is an ENV tensor, not an HWC camera. The shadow strategy
-            # passes it straight to the sync engine, outside build_dataset_frame.
+        if piper:
+            # The cloud is an ENV tensor, not an HWC camera. The PiPER strategy
+            # passes it to the engine as a packed frame, outside build_dataset_frame.
             dataset_features[policy_config.cloud_key] = {
                 "dtype": "float32",
                 "shape": policy_config.input_features[policy_config.cloud_key].shape,
@@ -698,7 +703,7 @@ def build_rollout_context(
         _attach_planner(cfg, inference_strategy, robot_wrapper, preprocessor, policy_config)
 
         # Keep hardware closed while loading resources that may block robot control threads.
-        if shadow:
+        if piper:
             from .strategies.piper_shadow import prepare_acceleration
 
             prepare_acceleration(robot, policy, cfg.strategy)

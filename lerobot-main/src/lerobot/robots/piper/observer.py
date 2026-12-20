@@ -7,12 +7,16 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Full, Queue
+from typing import TYPE_CHECKING
 
 from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, STATE_NAMES
 
 from ..config import RobotConfig
 from ..robot import Robot
 from .protection import PiperSDKLimits
+
+if TYPE_CHECKING:
+    from lerobot.processor.piper_geometry.observation import Observation
 
 
 @RobotConfig.register_subclass("piper_observer")
@@ -26,6 +30,7 @@ class PiperObserverConfig(RobotConfig):
 
 class PiperObserver(Robot):
     name = "piper_observer"
+    log_prefix = "shadow"
     config_class = PiperObserverConfig
 
     def __init__(self, config: PiperObserverConfig):
@@ -34,7 +39,7 @@ class PiperObserver(Robot):
         self._resources = None
         self.sample = None
         self.gpu_geometry = None
-        self.root = config.output / datetime.now().strftime("shadow_%Y%m%d_%H%M%S_%f")
+        self.root = config.output / datetime.now().strftime(f"{self.log_prefix}_%Y%m%d_%H%M%S_%f")
         self._pending = Queue(maxsize=1)
         self._stop = threading.Event()
         self._failure = None
@@ -66,12 +71,16 @@ class PiperObserver(Robot):
     def send_action(self, action: dict) -> dict:
         raise PermissionError("piper_observer has no actuator transport")
 
+    def _open_bus(self, offset: int):
+        from lerobot.scripts.piper_record import PassiveLog
+
+        return PassiveLog(self.root, self.config.interface, offset, single_arm=self.config.single_arm)
+
     def connect(self, calibrate: bool = False) -> None:
         from calibration.d435i import camera
 
         from lerobot.cameras.realsense.rgbd_stream import HostClock
         from lerobot.scripts.piper_monitor import _link
-        from lerobot.scripts.piper_record import PassiveLog
 
         if self.is_connected:
             raise RuntimeError("observer already connected")
@@ -88,9 +97,7 @@ class PiperObserver(Robot):
             for _ in range(30):
                 pipe.wait_for_frames(2000)
             clock = HostClock.now()
-            self.bus = resources.enter_context(
-                PassiveLog(self.root, cfg.interface, clock.offset, single_arm=cfg.single_arm)
-            )
+            self.bus = resources.enter_context(self._open_bus(clock.offset))
             (self.root / "clock.json").write_text(json.dumps({"offset_ns": clock.offset}))
             worker = threading.Thread(target=self._read, args=(pipe, clock), name="piper-rgbd", daemon=True)
             worker.start()
@@ -103,7 +110,7 @@ class PiperObserver(Robot):
         if worker.is_alive():
             raise RuntimeError("D435i reader failed to stop")
 
-    def _publish(self, packet: tuple) -> None:
+    def _publish(self, packet: "Observation") -> None:
         try:
             self._pending.put_nowait(packet)
         except Full:
@@ -119,7 +126,6 @@ class PiperObserver(Robot):
         from lerobot.processor.piper_geometry.observation import build_observation
 
         sampler = Sampler()
-        previous = None
         try:
             while not self._stop.is_set():
                 frames = pipe.wait_for_frames(1000)
@@ -129,9 +135,7 @@ class PiperObserver(Robot):
                     obs = build_observation(
                         planned, item, feedback, self.workspace, self.tolerance_ms, self.gpu_geometry
                     )
-                    # Pair at acquisition cadence, before dropping pending inference jobs.
-                    self._publish((previous, obs))
-                    previous = obs if obs.state is not None else None
+                    self._publish(obs)
         except Exception as exc:
             self._failure = exc
 
@@ -144,7 +148,7 @@ class PiperObserver(Robot):
             raise RuntimeError("D435i/P02 stream unavailable") from self._failure or exc
         if self._failure:
             raise RuntimeError("D435i/P02 stream failed") from self._failure
-        self.previous, self.sample = packet
+        self.sample = packet
         if self.sample.state is None:
             return {}
         return dict(zip(STATE_NAMES, self.sample.state.tolist(), strict=True))

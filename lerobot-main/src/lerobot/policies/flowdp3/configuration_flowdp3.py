@@ -15,6 +15,7 @@ from lerobot.common.piper import (
 )
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig
+from lerobot.policies.rtc import RTCConfig
 
 _ABLATIONS = {
     "A": (CLOUD, "pointnetpp"),
@@ -30,7 +31,8 @@ class FlowDP3Config(PreTrainedConfig):
     action_key: str = ACTION_JOINT
     ablation: str = "D"
     num_points: int | None = None
-    n_obs_steps: int = 2
+    n_obs_steps: int = 1
+    rtc_config: RTCConfig | None = None
     horizon: int = 16
     n_action_steps: int = 8
     radius1: float = 0.04
@@ -69,8 +71,11 @@ class FlowDP3Config(PreTrainedConfig):
             raise ValueError("invalid flow parameters")
         if self.ablation not in _ABLATIONS or self.action_key not in ACTION_NAMES:
             raise ValueError("expected ablation A/B/C/D and action_joint or action_ee")
-        if (self.n_obs_steps, self.horizon, self.n_action_steps) != (2, 16, 8):
-            raise ValueError("FlowDP3 v0.1 uses 2 observation steps, horizon 16 and 8 action steps")
+        if (self.n_obs_steps, self.horizon, self.n_action_steps) != (1, 16, 8):
+            raise ValueError(
+                "FlowDP3 requires n_obs_steps=1, horizon=16 and n_action_steps=8. "
+                "Retrain two-frame checkpoints with the single-frame configuration."
+            )
         if not all(isfinite(r) and r > 0 for r in (self.radius1, self.radius2)):
             raise ValueError("point grouping radii must be positive and finite")
         if self.num_points is None:
@@ -129,13 +134,16 @@ class FlowDP3Config(PreTrainedConfig):
             raise ValueError("geometry must stay in metres")
 
     @property
+    def chunk_size(self) -> int:
+        return self.horizon
+
+    @property
     def observation_delta_indices(self) -> list[int]:
-        return list(range(1 - self.n_obs_steps, 1))
+        return [0]
 
     @property
     def action_delta_indices(self) -> list[int]:
-        start = 1 - self.n_obs_steps
-        return list(range(start, start + self.horizon))
+        return list(range(self.horizon))
 
     @property
     def reward_delta_indices(self) -> None:

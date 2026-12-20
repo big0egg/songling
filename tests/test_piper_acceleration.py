@@ -80,9 +80,9 @@ def test_capture_preserves_draws_across_resets_and_keeps_checks():
         device="cuda", num_points=512, down_dims=(16, 32, 64), num_inference_steps=2
     )
     policy = get_policy_class("flowdp3")(cfg).eval().cuda()
-    xyz = torch.randn(1, 2, 512, 3, device="cuda") * 0.1
+    xyz = torch.randn(1, 1, 512, 3, device="cuda") * 0.1
     obs = {
-        STATE: torch.randn(1, 2, 23, device="cuda"),
+        STATE: torch.randn(1, 1, 23, device="cuda"),
         DISTANCE: torch.cat((xyz, xyz.norm(dim=-1, keepdim=True)), -1),
     }
     noise = torch.randn(1, 16, 7, device="cuda")
@@ -97,7 +97,7 @@ def test_capture_preserves_draws_across_resets_and_keeps_checks():
         policy.reset()
         torch.cuda.manual_seed(42)
         result = [policy.predict_action_chunk(obs) for _ in range(2)]
-        assert torch.equal(reference, first)
+        assert torch.equal(reference[:, :8], first)
         assert all(torch.equal(a, b) for a, b in zip(expected, result, strict=True))
         assert not torch.equal(result[0], result[1])
         with pytest.raises(ValueError, match="noise"):

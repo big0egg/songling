@@ -99,7 +99,7 @@ PIPER_RECORDING="$REC" "$PY" -m pytest -q -s paint/tests
 ~~~python
 from paint.tsne import extract_latest, save_features
 
-# 在每个决策批次调用，batch 含策略所选的点云观测窗口
+# 在每个决策批次调用，batch 含当前单帧点云 [B,1,N,C] 或 [B,N,C]
 features = extract_latest(policy, batch)
 # 汇总同一来源的所有批次后保存，以下数组逐行对应
 save_features("expert.npz", features=all_features, episode=episode_ids,
@@ -120,7 +120,7 @@ save_features("rollout.npz", features=rollout_features, episode=rollout_ids,
 
 ## 5. 训练后接入 action flow
 
-[模型当前接口](../lerobot-main/src/lerobot/policies/flowdp3/modeling_flowdp3.py) 尚未实现动作采样器。等实际采样器可用后，在一次固定观测的推理中用 [FlowTrace](action_flow.py) 记录初始噪声和每个已接受的更新状态。以下为调用位置示意，模块本身不加载权重、不执行动作。
+[模型当前接口](../lerobot-main/src/lerobot/policies/flowdp3/modeling_flowdp3.py) 已返回完整 16 步动作。在一次固定观测的推理中用 [FlowTrace](action_flow.py) 记录初始噪声和每个已接受的更新状态。以下为调用位置示意，模块本身不加载权重、不执行动作。
 
 ~~~python
 from paint.action_flow import FlowTrace
@@ -138,7 +138,7 @@ trace.save("flow.npz", frame=frame, model_id=model_id, action_key=policy.config.
 ~~~
 
 - 每个 `x` 是同一决策的完整 `[16,7]` 或 `[16,10]` 动作块，允许单样本批维。推理时间递增。没有速度记录时每次只传 `t, x`。
-- `decode` 将单个 NumPy 动作块逆变换为物理量，保留全部 16 步。最终的 `[1:9]` 必须与同次推理返回的 8 步物理动作一致。不要再对已经截取的输出切片。
+- `decode` 将单个 NumPy 动作块逆变换为物理量，保留全部 16 步。`prediction` 传入同一次推理的 16 步物理动作，或传入 Sync 的前 8 步。保存时核对传入的全部步，绘图取 `[0:8]`。旧双帧模型的缓存需要重新生成。
 - J7 通过对应的 P02 正运动学及存档工具变换得到 TCP，要求参考点为 G。E10 的前三维已是基座系绝对位置，直接画出，无需累加。可选传入 `measured_tcp`，形状为 `[8,3]`，用于叠加同次决策后实测的 TCP 轨迹。
 - 缓存保留完整状态、解码值、位置及可选速度场。绘图选取初始、最接近推理时间中点的真实中间状态和最终状态。灰色箭头表示相邻展示阶段的预测位置变化，颜色对应预测步。当前尚未用训练权重验证这两个训练后入口。
 

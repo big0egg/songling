@@ -3,7 +3,8 @@
 import json
 import logging
 import time
-from collections import Counter
+from collections import Counter, deque
+from dataclasses import asdict
 from itertools import pairwise
 from pathlib import Path
 
@@ -31,8 +32,8 @@ METRICS = (
 def summarize(rows: list[dict], overwritten: int) -> dict:
     counts = Counter(r["status"] for r in rows)
     measured = [r for r in rows if r["status"] in ("valid", "expired")]
-    refills = [r for r in measured if r.get("action_index", 0) == 0]
-    refill_total = stats([r["total_ms"] for r in refills])
+    refills = [r for r in measured if r.get("refill", r.get("action_index", 0) == 0)]
+    refill_total = stats([r.get("refill_ms", r["total_ms"]) for r in refills])
     latency = {key: stats([r[key] for r in measured if r[key] is not None]) for key in METRICS}
     # Waiting between /start commands is neither a dropped frame nor inference time.
     intervals = [
@@ -56,6 +57,9 @@ def summarize(rows: list[dict], overwritten: int) -> dict:
         "span_s": seconds,
         "slot_hz": hz,
         "network_calls": len(refills),
+        "queue_exhaustions": counts["starved"],
+        "expired_slots": counts["expired"] + counts["expired_chunk"],
+        "trimmed_steps": stats([r["trimmed_steps"] for r in refills if r.get("trimmed_steps") is not None]),
         "prediction_hz": len(refills) / active_s if active_s else 0,
         "on_time_hz": counts["valid"] / active_s if active_s else 0,
         "refill_total_ms": refill_total,
@@ -91,10 +95,14 @@ class ShadowLog:
                 "fps": cfg.fps,
                 "warmup": cfg.strategy.warmup,
                 "policy": cfg.policy.type,
+                "n_obs_steps": cfg.policy.n_obs_steps,
+                "inference": {"type": cfg.inference.type, **asdict(cfg.inference)},
                 "action_key": cfg.policy.action_key,
                 "ablation": cfg.policy.ablation,
                 "tf32": cfg.tf32,
-                "dispatch": False,
+                "dispatch": not cfg.strategy.prediction_only,
+                "speed_percent": getattr(cfg.robot, "speed_percent", None),
+                "gripper_effort": getattr(cfg.robot, "gripper_effort", None),
                 "interactive": cfg.interactive,
                 "sdk_limits": robot.sdk_limits.metadata,
                 "single_arm": cfg.robot.single_arm,
@@ -106,6 +114,10 @@ class ShadowLog:
         self.segment += 1
         self.count = 0
         self.started = time.monotonic()
+        self.refills = 0
+        self.expired = 0
+        self.exhaustions = 0
+        self.refill_samples = deque(maxlen=100)
         self._overwrite_start = robot.overwritten
 
     def end(self, robot) -> None:
@@ -117,6 +129,17 @@ class ShadowLog:
 
     def write(self, row: dict) -> None:
         row["segment"] = self.segment
+        if row.get("refill"):
+            self.refills += 1
+            self.refill_samples.append(row.get("refill_ms", row["total_ms"]))
+        self.expired += row["status"] in ("expired", "expired_chunk")
+        self.exhaustions += row["status"] == "starved"
+        row.update(
+            prediction_hz=self.refills / max(0.1, time.monotonic() - self.started),
+            expired_slots=self.expired,
+            queue_exhaustions=self.exhaustions,
+            recent_refill_ms=stats(list(self.refill_samples)) or None,
+        )
         self.stream.write(json.dumps(row, allow_nan=False) + "\n")
         self.count += int(row["status"] in ("valid", "expired"))
 
@@ -126,11 +149,13 @@ class ShadowLog:
             rows = [json.loads(line) for line in f]
         report = summarize(rows, self.overwritten)
         report["segments"] = self.segment
+        report["submitted_targets"] = sum("sent_action" in row for row in rows)
+        report["dispatch_errors"] = sum("dispatch_error" in row for row in rows)
         report.update(link=robot.bus.counters, peak_vram_mib=torch.cuda.max_memory_allocated() / 2**20)
         _save(self.root / "summary.json", report)
         _save(self.root / "latency.json", report["latency_ms"])
         logger.info(
-            "Shadow %s | network %.2f Hz | %s | refill ms %s | CAN TX delta %s",
+            "PiPER %s | network %.2f Hz | %s | refill ms %s | CAN TX delta %s",
             self.root,
             report["prediction_hz"],
             report["status"],

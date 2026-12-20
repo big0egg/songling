@@ -15,15 +15,17 @@ def extract_latest(policy, batch):
         raise ValueError("先将已加载训练权重的策略切换到 eval 模式")
     cfg = policy.config
     points = batch[cfg.cloud_key]
-    expected = (cfg.n_obs_steps, *cfg.input_features[cfg.cloud_key].shape)
+    if points.ndim == 3:
+        points = points.unsqueeze(1)
+    expected = (1, *cfg.input_features[cfg.cloud_key].shape)
     if points.ndim != 4 or tuple(points.shape[1:]) != expected:
         raise ValueError(f"期望点云观测窗口 [B,T,N,C]，其中 (T,N,C) 为 {expected}")
     with torch.inference_mode():
         # Mirror FlowDP3Policy.encode_observation, before concatenating the state branch.
-        encoded = policy.cloud_encoder(points.flatten(0, 1))
-        if encoded.shape != (points.shape[0] * cfg.n_obs_steps, 64) or not torch.isfinite(encoded).all():
+        encoded = policy.cloud_encoder(points[:, 0])
+        if encoded.shape != (points.shape[0], 64) or not torch.isfinite(encoded).all():
             raise ValueError("期望每帧一个有限的 64 维点云特征")
-        return encoded.reshape(points.shape[0], cfg.n_obs_steps, 64)[:, -1].float().cpu().numpy()
+        return encoded.float().cpu().numpy()
 
 
 def save_features(path, *, features, episode, step, progress, model_id, success=None):

@@ -47,7 +47,7 @@ from .contracts import (
     ObservationSnapshot,
     QueryKind,
 )
-from .execution import ChunkRuntime, HoldState
+from .execution import ChunkRequest, ChunkRuntime, HoldState
 from .prediction import chunk_inference_context, predict_chunk
 
 logger = logging.getLogger(__name__)
@@ -500,13 +500,37 @@ class RTCInferenceEngine(InferenceEngine):
     # RTC: background inference thread
     # ------------------------------------------------------------------
 
+    def _next_request(self) -> ChunkRequest | None:
+        """Bind a raw robot observation to the current queue before inference."""
+        if self._rtc_queue_threshold < 0 or not self._runtime.should_request():
+            return None
+        with self._obs_lock:
+            obs = self._obs_holder.get("obs")
+            capture_time = self._obs_holder.get("capture_time")
+            epoch_before = self._reset_epoch
+        if obs is None or capture_time is None:
+            return None
+        with self._task_lock:
+            task, task_version = self._task, self._task_version
+            self._task_changed = False
+        frame = build_dataset_frame(self._obs_features, obs, prefix="observation")
+        observation = ObservationSnapshot(frame, capture_time, task, task_version)
+        with self._obs_lock:
+            if epoch_before != self._reset_epoch or self._reset_pending:
+                return None
+            return self._runtime.begin(observation)
+
+    def _accept_chunk(self, request: ChunkRequest, chunk: ActionChunk) -> bool:
+        with self._task_lock:
+            return self._runtime.accept(request, chunk, task_version=self._task_version)
+
     def _rtc_loop(self) -> None:
         """Own all policy/processor mutations and use the shared chunk runtime."""
         try:
             policy_device = torch.device(self._device)
             # Exercise both continuation branches and a nonzero delay before motion.
             # These representative graphs cannot cover every task/shape specialization.
-            warmup_required = self._compile_warmup_inferences if self._use_torch_compile else 0
+            warmup_required = self._compile_warmup_inferences if not self.ready else 0
             inference_count = 0
             warmup_previous: tuple[torch.Tensor, torch.Tensor] | None = None
             consecutive_discards = 0
@@ -565,28 +589,13 @@ class RTCInferenceEngine(InferenceEngine):
                             self._hold.clear()
                             self._obs_holder["obs"] = None
                     continue
-                if self._rtc_queue_threshold < 0 or not self._runtime.should_request():
-                    time.sleep(_RTC_IDLE_SLEEP_S)
-                    continue
-                with self._obs_lock:
-                    obs = self._obs_holder.get("obs")
-                    capture_time = self._obs_holder.get("capture_time")
-                    epoch_before = self._reset_epoch
-                if obs is None or capture_time is None:
-                    time.sleep(_RTC_IDLE_SLEEP_S)
-                    continue
-                with self._task_lock:
-                    task, task_version = self._task, self._task_version
-                    self._task_changed = False
-                frame = build_dataset_frame(self._obs_features, obs, prefix="observation")
-                observation = ObservationSnapshot(frame, capture_time, task, task_version)
-                with self._obs_lock:
-                    if epoch_before != self._reset_epoch or self._reset_pending:
-                        continue
-                    request = self._runtime.begin(observation)
+                request = self._next_request()
                 if request is None:
                     time.sleep(_RTC_IDLE_SLEEP_S)
                     continue
+                observation = request.observation
+                task, task_version = observation.task, observation.task_version
+                capture_time = observation.capture_time
                 previous = request.continuation.model_actions
                 canonical_previous = request.continuation.canonical_actions
                 delay = request.delay
@@ -647,8 +656,7 @@ class RTCInferenceEngine(InferenceEngine):
                     provenance=ActionProvenance(capture_time, task, task_version),
                     prediction=prediction.prediction,
                 )
-                with self._task_lock:
-                    accepted = self._runtime.accept(request, chunk, task_version=self._task_version)
+                accepted = self._accept_chunk(request, chunk)
                 if accepted:
                     consecutive_discards = 0
                 elif request.generation != self._runtime.generation:

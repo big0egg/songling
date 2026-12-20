@@ -3,7 +3,7 @@ down_dims: [512, 1024, 2048]
 radius1: 0.04
 radius2: 0.14
 num_points: 2048
-n_obs_steps: 2
+n_obs_steps: 1
 horizon: 16
 n_action_steps: 8
 fm_eps: 0.01

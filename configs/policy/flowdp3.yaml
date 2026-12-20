@@ -2,7 +2,7 @@
 ablation: D
 radius1: 0.04
 radius2: 0.10
-n_obs_steps: 2
+n_obs_steps: 1
 horizon: 16
 n_action_steps: 8
 device: cpu
