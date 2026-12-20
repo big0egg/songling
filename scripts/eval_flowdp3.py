@@ -13,6 +13,18 @@ from lerobot.processor.piper_geometry.calibration import Workspace
 from torch.utils.data import DataLoader, Subset
 
 
+def validate_pointcloud(run: dict, cfg: FlowDP3Config) -> None:
+    if "pointcloud" not in run:
+        if cfg.encoder_type == "pointnetpp":
+            raise ValueError(
+                "Legacy A/B checkpoint lacks the global_mlp. Retrain SSG v2."
+            )
+    elif run["pointcloud"] != cfg.pointcloud_contract:
+        raise ValueError(
+            "checkpoint point cloud representation or encoder version differs"
+        )
+
+
 def tcp(
     actions: torch.Tensor, workspace: Workspace
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -118,6 +130,7 @@ def main():
     saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     run = saved["run"]
     cfg = FlowDP3Config(**run["policy"], device=args.device)
+    validate_pointcloud(run, cfg)
     view = PiperTrainingView.from_task_id(
         run["task_id"], cfg, datasets_root=Path(run["datasets_root"])
     )

@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor, nn
 
-from lerobot.common.piper import CLOUD, STATE
+from lerobot.common.piper import STATE
+from lerobot.policies.checkpoint import SafetensorsCheckpoint
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION
 
@@ -24,24 +25,39 @@ class FlowDP3Policy(PreTrainedPolicy):
     config_class = FlowDP3Config
     name = "flowdp3"
 
-    def __init__(self, config: FlowDP3Config, **kwargs):
+    def __init__(self, config: FlowDP3Config, *, encoder_seed: int | None = None, **kwargs):
         super().__init__(config, **kwargs)
         config.validate_features()
         radii = (config.radius1, config.radius2)
-        if config.ablation in ("A", "B"):
-            self.cloud_encoder = PointNetPPEncoder(
-                *radii, input_dim=config.input_features[config.cloud_key].shape[-1]
-            )
-        else:
-            representation = "xyz" if config.cloud_key == CLOUD else "ee_vector_distance"
-            self.cloud_encoder = EERelationPointNetPPEncoder(
-                *radii, input_representation=representation, debug_checks=True
-            )
+        # Train on CPU-initialized weights. Different encoder sizes must not shift
+        # the state MLP, U-Net or training noise stream in paired experiments.
+        with torch.random.fork_rng(devices=[], enabled=encoder_seed is not None):
+            if encoder_seed is not None:
+                torch.default_generator.manual_seed(encoder_seed)
+            if config.encoder_type == "pointnetpp":
+                self.cloud_encoder = PointNetPPEncoder(
+                    *radii, input_dim=config.input_features[config.cloud_key].shape[-1]
+                )
+            else:
+                self.cloud_encoder = EERelationPointNetPPEncoder(
+                    *radii, input_representation=config.representation, debug_checks=True
+                )
         self.state_encoder = nn.Sequential(nn.Linear(23, 64), nn.ReLU(), nn.Linear(64, 64))
         self.model = ConditionalUnet1D(config.action_dim, config.down_dims)
         self.inference_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         self.inference_graph: FlowDP3Graph | None = None
         self.reset()
+
+    @classmethod
+    def _load_checkpoint(
+        cls, model: "FlowDP3Policy", checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> "FlowDP3Policy":
+        # LeRobot defaults to non-strict loading. Never evaluate a randomly initialized readout.
+        if isinstance(model.cloud_encoder, PointNetPPEncoder):
+            required = {f"cloud_encoder.global_mlp.{k}" for k in model.cloud_encoder.global_mlp.state_dict()}
+            if not required <= checkpoint.keys():
+                raise ValueError("Incompatible A/B checkpoint: missing global_mlp weights. Retrain SSG v2.")
+        return super()._load_checkpoint(model, checkpoint, map_location, strict)
 
     def validate_batch(self, batch: dict[str, Tensor], *, require_action: bool = True) -> None:
         cfg = self.config

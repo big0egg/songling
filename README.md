@@ -82,7 +82,9 @@ python -m pip check
 python scripts/check_backend.py --backend rocm
 ```
 
-`pip check` 应显示 `No broken requirements found.`。[后端检查](scripts/check_backend.py)会打印显卡型号与 PyTorch 构建，并检查编码器反向传播、Conv1d、AdamW 和权重回读。通过时会显示 `PASS  cuda` 或 `PASS  rocm`。本机已通过 CPU 和 CUDA 检查。使用结束后运行 `conda deactivate`。
+`pip check` 应显示 `No broken requirements found.`。使用 uv 创建的环境可运行 `uv pip check --python .venv-rocm/bin/python`。[后端检查](scripts/check_backend.py)默认使用小宽度 U-Net 和 2048 点合成观测，覆盖 A/B/C/D 与 J7/E10，检查完整策略损失、反向传播、AdamW 更新、EMA 回读和固定噪声动作预测。通过时显示 `PASS  cuda` 或 `PASS  rocm`。使用结束后运行 `conda deactivate`。
+
+如需测正式宽度和批量，在已激活的 ROCm 环境运行 `python scripts/check_backend.py --backend rocm --full-size --batch-size 80`。可追加 `--groups A B C --action-key action_joint` 选择子集。该测试仅执行一次参数更新，报告 PyTorch 分配显存峰值，持续训练还需考虑后续更新的优化器状态。真实示教的批量训练和结果汇总见[四组点云消融](introduce.md#四组点云消融)。
 
 ## 4. 常见环境问题
 

@@ -98,7 +98,7 @@ python -m lerobot.scripts.piper_replay --episodes data/runs/task_000_pick_place/
 
 用 `PiperTrainingView.from_task_id(0, config)` 读取任务 0 的默认导出目录。项目 `task_id` 随数据保存，LeRobot 根据任务描述在每份数据集内分配 `task_index`。单独导出任务 1 时，`task_id=1`、`task_index=0`。二者都不进入策略观测。
 
-每个任务按完整示教轨迹划分训练集、验证集。同一条示教切出的片段放在同一组。每次输入最近两帧 `observation.state` 和 `observation.pointcloud_distance`，监督窗口为 16 步。每组只选对应的动作列，归一化统计只用训练集计算。
+每个任务按完整示教轨迹划分训练集、验证集。同一条示教切出的片段放在同一侧。每次输入最近两帧 `observation.state` 和所选组别的点云，监督窗口为 16 步。每组只选对应的动作列，归一化统计只用训练集计算。点云保持米制。
 
 ### 训练机准备与数据导出
 
@@ -106,6 +106,8 @@ python -m lerobot.scripts.piper_replay --episodes data/runs/task_000_pick_place/
 
 ```bash
 source .venv-rocm/bin/activate
+# 如果当前终端已加载其他 Python 版本的 ROS 环境，在独立训练终端执行
+unset PYTHONPATH LD_LIBRARY_PATH
 export HF_HOME="$PWD/outputs/hf-cache" HF_HUB_OFFLINE=1
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 python scripts/check_backend.py --backend rocm
@@ -121,9 +123,35 @@ python -m lerobot.scripts.piper_replay --task_id 0 --root data --export
 
 追加示教后，使用新的导出目录，例如 `--export data/datasets_v2/task_000_pick_place`，训练时传 `--datasets-root data/datasets_v2`。默认留出 `episode_000002`，可用 `--val-recordings episode_000002 episode_000005` 显式选择。每侧至少需要一个连续 16 帧窗口。当前两条示教导出 755 帧，7 个片段，训练和验证分别有 436、264 个完整窗口。
 
+### 四组点云消融
+
+四组共用同一份 `v1_observed` 导出，同一动作空间下使用相同的示教划分、窗口采样、状态网络和 U-Net 初始权重。点云编码器单独初始化，种子记在 `run.json` 的 `encoder_seed`。单组训练默认 D。
+
+| 组别 | 每帧点云 | 编码器 | 编码器参数量 |
+|---|---|---|---:|
+| A | 基座 XYZ，3 维 | PointNet++ SSG v2 | 164,416 |
+| B | 相对 TCP 位移及距离，4 维 | PointNet++ SSG v2 | 164,480 |
+| C | 基座 XYZ，3 维 | 自研关系编码器，内部计算到基座原点的距离 | 198,450 |
+| D | 相对 TCP 位移及距离，4 维 | 自研末端关系编码器 | 198,450 |
+
+A/C 读取 `observation.point_cloud`。B/D 使用 `observation.pointcloud_distance`，训练前按相同点序核对前三维等于 XYZ 减去同帧未归一化的 `state[12:15]`，第四维等于位移模长。普通编码器在第二层后拼接中心坐标与局部特征，经过 259→256 的全局 MLP，再做最大池化。缺少该层的旧 A/B 权重需要重新训练，旧 C/D 断点仍可恢复。
+
+以下示例在一张显卡上串行训练 A、B、C，每组 20 次更新，只记录本地指标。要同时重跑基线，两个命令都使用 `--groups A B C D`。E10 改用 `--action-key action_ee` 和 `E10` 目录。
+
+```bash
+python scripts/train_ablation.py --task-id 0 --groups A B C \
+  --action-key action_joint --device cuda --batch-size 80 --steps 20 --seed 42 --wandb-mode disabled
+python scripts/summarize_ablation.py outputs/ablation/pick_place/J7 --groups A B C --seed 42
+```
+
+- 输出按 `<输出根目录>/<任务名>/<J7或E10>/<组别>/seed_<种子>/` 隔离。默认根目录为 `outputs/ablation`。重复训练时指定新的 `--output`，已有目录不会被覆盖。
+- 原训练命令追加 `--resume` 可跳过已完成的组、恢复已有断点、启动未开始的组。未到验证间隔就用 `--stop-after` 暂停时只保存断点，避免额外选择最佳模型。中断时尚无断点的目录需要另选输出路径。
+- 汇总输出 CSV，包含末轮及最佳 EMA 的归一化动作 MSE、最佳 EMA 对应的物理误差。只合并相同数据清单、划分、动作空间和训练设置的完整运行。离线误差不能代替真机成功率。
+- 仅训练某一组可用 `python scripts/train_flowdp3.py --ablation C --action-key action_joint --device cuda --wandb-mode disabled`。训练侧支持四组，在线推理仍遵循第 3 节的输入限制。
+
 ### 短训练与可视化
 
-[短测配置](configs/train/pick_place.yaml)使用 D 组、2048 点、两层半径 0.04 / 0.14 m。两次速度预测共享权重并参与反传，损失为分段终点误差加 1e-5 倍的速度一致性误差。采样沿用原配置的零随机扩散系数和 10 步求解。
+[短测配置](configs/train/pick_place.yaml)为四组共用，使用 2048 点、两层半径 0.04 / 0.14 m。两次速度预测共享权重并参与反传，损失为分段终点误差加 1e-5 倍的速度一致性误差。采样沿用原配置的零随机扩散系数和 10 步求解。
 
 **默认使用参考项目的完整网络。** FiLM U-Net 三个阶段的通道数为 `[512, 1024, 2048]`，直接运行下方命令即可。`--full-size` 仍可显式指定这一宽度。此前使用 `[64, 128, 256]` 的短测权重只适用于对应的小网络，不能在完整网络上直接续训。
 

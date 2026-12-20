@@ -11,10 +11,18 @@ class RunLogger:
         if mode != "disabled":
             import wandb
 
+            policy = config["policy"]
+            label = "J7" if policy["action_key"] == "action_joint" else "E10"
+            name = f"{config['task']}-{policy['ablation']}-{label}-seed{config['seed']}"
             self.run = wandb.init(
                 project="songling-flowdp3",
                 group=config["task"],
-                name=root.name,
+                name=name if root.name == f"seed_{config['seed']}" else root.name,
+                tags=[
+                    policy["ablation"],
+                    label,
+                    config.get("pointcloud", {}).get("encoder", "legacy"),
+                ],
                 dir=str(root.resolve()),
                 config=config,
                 mode=mode,

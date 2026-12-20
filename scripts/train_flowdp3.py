@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 import yaml
-from eval_flowdp3 import evaluate
+from eval_flowdp3 import evaluate, validate_pointcloud
 from lerobot.common.piper import ACTION_EE, ACTION_JOINT
 from lerobot.datasets.piper import DATASETS_ROOT, PiperTrainingView, load_task
 from lerobot.optim import EMA
@@ -20,13 +20,18 @@ from torch.utils.data import default_collate
 from wandb_logger import RunLogger
 
 
-def arguments():
+def arguments(*, sweep=False):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", type=Path, default=Path("configs/train/pick_place.yaml"))
     p.add_argument("--task-id", type=int, default=0)
     p.add_argument("--datasets-root", type=Path, default=DATASETS_ROOT)
     p.add_argument("--val-recordings", nargs="+", default=["episode_000002"])
-    p.add_argument("--ablation", choices=list("ABCD"), default="D")
+    if sweep:
+        p.add_argument(
+            "--groups", nargs="+", choices=list("ABCD"), default=list("ABCD")
+        )
+    else:
+        p.add_argument("--ablation", choices=list("ABCD"), default="D")
     p.add_argument(
         "--action-key", choices=[ACTION_JOINT, ACTION_EE], default=ACTION_JOINT
     )
@@ -51,7 +56,9 @@ def arguments():
     p.add_argument(
         "--wandb-mode", choices=["online", "offline", "disabled"], default="offline"
     )
-    p.add_argument("--output", type=Path)
+    p.add_argument(
+        "--output", type=Path, default=Path("outputs/ablation") if sweep else None
+    )
     p.add_argument(
         "--resume",
         action="store_true",
@@ -73,6 +80,8 @@ def arguments():
         p.error("--stop-after must be within the training budget")
     if a.resume and not a.output:
         p.error("resume requires --output")
+    if sweep and len(set(a.groups)) != len(a.groups):
+        p.error("--groups cannot contain duplicate groups")
     return a
 
 
@@ -99,7 +108,7 @@ def save_checkpoint(path, run, stats, policy, optimizer, ema, step, rng, logger,
     temp.replace(path)
 
 
-def train(a):
+def train(a, *, skip_completed=False):
     if a.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("GPU unavailable. Use --device cpu for CPU tests.")
     torch.manual_seed(a.seed)
@@ -107,7 +116,12 @@ def train(a):
     params = yaml.safe_load(a.config.read_text())
     if a.full_size:
         params["down_dims"] = [512, 1024, 2048]
-    params.update(action_key=a.action_key, ablation=a.ablation)
+    for key in ("action_key", "ablation"):
+        if key in params and params[key] != getattr(a, key):
+            raise ValueError(
+                f"{key} in {a.config} conflicts with the selected training view"
+            )
+        params[key] = getattr(a, key)
     cfg = FlowDP3Config(device=a.device, **params)
     view = PiperTrainingView.from_task_id(a.task_id, cfg, datasets_root=a.datasets_root)
     training, validation = view.split_windows(set(a.val_recordings))
@@ -116,7 +130,10 @@ def train(a):
     manifest = (view.dataset.root / "meta/piper.json").read_bytes()
     workspace = Workspace(json.loads(manifest)["calibration"])
     workspace.require_real()
-    policy = get_policy_class(cfg.type)(cfg).to(cfg.device)
+    if workspace.geometry.num_points != cfg.num_points:
+        raise ValueError("point count differs from the calibrated workspace")
+    encoder_seed = (a.seed + 1) % 2**64
+    policy = get_policy_class(cfg.type)(cfg, encoder_seed=encoder_seed).to(cfg.device)
     preset = cfg.get_optimizer_preset()
     optimizer = torch.optim.AdamW(
         policy.get_optim_params(),
@@ -133,6 +150,9 @@ def train(a):
         "task_id": a.task_id,
         "task": task.name,
         "policy": params,
+        "pointcloud": cfg.pointcloud_contract,
+        "encoder_seed": encoder_seed,
+        "encoder_parameters": sum(p.numel() for p in policy.cloud_encoder.parameters()),
         "datasets_root": str(a.datasets_root),
         "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
         "calibration_id": workspace.profile["calibration_id"],
@@ -140,6 +160,7 @@ def train(a):
         "train_count": len(training),
         "val_count": len(validation),
         "val_windows": a.val_windows,
+        "val_every": a.val_every,
         "steps": a.steps,
         "warmup": a.warmup,
         "seed": a.seed,
@@ -159,8 +180,22 @@ def train(a):
     start, stop, best, run_id = 0, a.stop_after or a.steps, float("inf"), None
     if a.resume:
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        validate_pointcloud(saved["run"], cfg)
+        if "pointcloud" not in saved["run"]:
+            # Existing C/D runs predate these metadata fields. Retain their original
+            # run identity and restore the exact saved weights and RNG states below.
+            for key in (
+                "pointcloud",
+                "encoder_seed",
+                "encoder_parameters",
+                "val_every",
+            ):
+                run.pop(key)
         if saved["run"] != run:
             raise ValueError("checkpoint dataset, model or training settings differ")
+        if skip_completed and saved["step"] == stop == saved["ema"]["num_updates"]:
+            print(f"Already completed {root} at step {stop}", flush=True)
+            return
         policy.load_state_dict(saved["model"], strict=True)
         optimizer.load_state_dict(saved["optimizer"])
         ema.load_state_dict(saved["ema"])
@@ -209,7 +244,11 @@ def train(a):
                 before = probe.detach().clone()
             optimizer.step()
             ema.step(policy)
-            if step == start + 1 and torch.equal(before, probe):
+            if (
+                step == start + 1
+                and optimizer.param_groups[0]["lr"] > 0
+                and torch.equal(before, probe)
+            ):
                 raise RuntimeError("point encoder did not update")
             metrics = {f"train/{key}": val for key, val in parts.items()}
             metrics.update(
@@ -229,7 +268,8 @@ def train(a):
             metrics["system/step_seconds"] = elapsed
             metrics["system/windows_per_second"] = a.batch_size / elapsed
             plot = None
-            if step % a.val_every == 0 or step == stop:
+            # A planned pause must not give one group extra chances to select a best EMA.
+            if step % a.val_every == 0 or step == a.steps:
                 plot = root / f"validation-{step:06d}.png"
                 with ema.average_parameters(policy):
                     metrics.update(

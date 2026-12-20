@@ -52,6 +52,7 @@ class PointNetPPEncoder(nn.Module):
         self.debug_checks = bool(debug_checks)
         self.sa1 = _shared_mlp((3 + input_dim, 64, 64, 128))
         self.sa2 = _shared_mlp((131, 128, 128, 256))
+        self.global_mlp = _shared_mlp((259, 256))
         self.output_projection = nn.Linear(256, output_dim)
 
     def forward(self, geometry_xyz, point_features=None, return_debug=False):
@@ -89,7 +90,9 @@ class PointNetPPEncoder(nn.Module):
         j2, m2 = ball_query_indices(u1, u2, self.radius2, self.num_neighbors[1])
         g2 = torch.cat((gather_points(u1, j2) - u2.unsqueeze(2), gather_points(h1, j2)), dim=-1)
         h2 = masked_max(self.sa2(g2), m2)
-        output = self.output_projection(h2.max(dim=1).values)
+        # ManiSkill SSG reads the center coordinates together with the SA2 features.
+        regions = self.global_mlp(torch.cat((u2, h2), dim=-1))
+        output = self.output_projection(regions.max(dim=1).values)
         if not return_debug:
             return output
         return output, {

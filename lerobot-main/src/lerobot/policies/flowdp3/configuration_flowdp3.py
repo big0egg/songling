@@ -16,6 +16,13 @@ from lerobot.common.piper import (
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig
 
+_ABLATIONS = {
+    "A": (CLOUD, "pointnetpp"),
+    "B": (DISTANCE, "pointnetpp"),
+    "C": (CLOUD, "ee_relation_pointnetpp"),
+    "D": (DISTANCE, "ee_relation_pointnetpp"),
+}
+
 
 @PreTrainedConfig.register_subclass("flowdp3")
 @dataclass
@@ -60,7 +67,7 @@ class FlowDP3Config(PreTrainedConfig):
             and isfinite(self.alpha)
         ):
             raise ValueError("invalid flow parameters")
-        if self.ablation not in ("A", "B", "C", "D") or self.action_key not in ACTION_NAMES:
+        if self.ablation not in _ABLATIONS or self.action_key not in ACTION_NAMES:
             raise ValueError("expected ablation A/B/C/D and action_joint or action_ee")
         if (self.n_obs_steps, self.horizon, self.n_action_steps) != (2, 16, 8):
             raise ValueError("FlowDP3 v0.1 uses 2 observation steps, horizon 16 and 8 action steps")
@@ -78,7 +85,27 @@ class FlowDP3Config(PreTrainedConfig):
 
     @property
     def cloud_key(self) -> str:
-        return CLOUD if self.ablation in ("A", "C") else DISTANCE
+        return _ABLATIONS[self.ablation][0]
+
+    @property
+    def encoder_type(self) -> str:
+        return _ABLATIONS[self.ablation][1]
+
+    @property
+    def representation(self) -> str:
+        return "xyz" if self.cloud_key == CLOUD else "ee_vector_distance"
+
+    @property
+    def pointcloud_contract(self) -> dict[str, str | int]:
+        """Derived run metadata. SSG v1 lacked the 259-to-256 global MLP."""
+        return {
+            "key": self.cloud_key,
+            "representation": self.representation,
+            "encoder": self.encoder_type,
+            "encoder_version": 2 if self.encoder_type == "pointnetpp" else 1,
+            "frame": "P02_base",
+            "units": "m",
+        }
 
     @property
     def action_dim(self) -> int:

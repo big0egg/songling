@@ -7,7 +7,7 @@ import torch
 from torch import Tensor
 from torch.utils.data import Dataset
 
-from lerobot.common.piper import ACTION_NAMES, STATE, STATE_NAMES
+from lerobot.common.piper import ACTION_NAMES, CLOUD, DISTANCE, STATE, STATE_NAMES
 from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.policies.flowdp3 import FlowDP3Config
 
@@ -48,7 +48,8 @@ class PiperTrainingView(Dataset):
             self.action_key: config.output_features["action"],
         }.items():
             if (
-                tuple(meta.features[name]["shape"]) != feature.shape
+                name not in meta.features
+                or tuple(meta.features[name]["shape"]) != feature.shape
                 or meta.features[name]["dtype"] != "float32"
             ):
                 raise ValueError(f"incompatible field {name} in {root}")
@@ -101,6 +102,7 @@ class PiperTrainingView(Dataset):
         keys = [*self.names.values(), "episode_index", "aux.recording_index", "aux.original_frame_index"]
         raw = self.dataset.hf_dataset.select_columns(keys).with_format("torch")[:]
         data = {dest: raw[src].float() for dest, src in self.names.items()}
+        self._check_geometry(data)
         starts = ([], [])
         offset = 0
         for episode, part in enumerate(manifest["segments"]):
@@ -121,6 +123,29 @@ class PiperTrainingView(Dataset):
         if offset != len(self) or not all(starts):
             raise ValueError("expected complete 16-frame windows in both splits")
         return PiperWindows(data, starts[0]), PiperWindows(data, starts[1])
+
+    def _check_geometry(self, data: dict[str, Tensor]) -> None:
+        """Audit cached vectors before state normalization, without retaining a second cloud."""
+        if self.cloud_key == DISTANCE:
+            xyz = self.dataset.hf_dataset.select_columns([CLOUD]).with_format("torch")
+        for start in range(0, len(self), 256):
+            rows = slice(start, start + 256)
+            cloud = data[self.cloud_key][rows]
+            if not torch.isfinite(cloud).all():
+                raise ValueError(f"nonfinite {self.cloud_key} in batch starting at frame {start}")
+            if self.cloud_key == DISTANCE:
+                points = xyz[rows][CLOUD]
+                tcp = data[STATE][rows, None, 12:15]
+                delta, distance = cloud[..., :3], cloud[..., 3]
+                if (
+                    points.shape != delta.shape
+                    or (distance < 0).any()
+                    or not torch.allclose(delta, points - tcp, atol=1e-5, rtol=0)
+                    or not torch.allclose(distance, delta.norm(dim=-1), atol=1e-5, rtol=0)
+                ):
+                    raise ValueError(
+                        f"inconsistent XYZ, TCP or vector distance in batch starting at frame {start}"
+                    )
 
 
 class PiperWindows(Dataset):
