@@ -25,6 +25,8 @@ class Observation:
     state: np.ndarray | None = None
     xyz: np.ndarray | None = None
     vectors: np.ndarray | None = None
+    # Keep synchronized feedback for replay when geometry alone was invalid.
+    aligned_state: np.ndarray | None = None
 
     def inputs(self) -> dict[str, np.ndarray]:
         if self.state is None or self.vectors is None:
@@ -53,6 +55,7 @@ def build_observation(
         camera_ms=(received - snap.depth_ns) / 1e6,
         prepare_ms=(start - received) / 1e6,
     )
+    state = None
     try:
         aligned = sample_feedback(feedback, snap.rgb_ns, snap.depth_ns, ws.tool, tolerance_ms)
         state = np.asarray(aligned.pop("state"), dtype=np.float32)
@@ -62,6 +65,6 @@ def build_observation(
         metrics.setdefault("geometry_backend", "cpu")
         check_geometry(xyz, vectors, state, ws.geometry.num_points)
     except ValueError as exc:
-        return Observation(metrics | {"error": str(exc)}, capture)
+        return Observation(metrics | {"error": str(exc)}, capture, aligned_state=state)
     metrics["observation_ready_ns"] = time.monotonic_ns()
     return Observation(metrics, capture, state, xyz, vectors)

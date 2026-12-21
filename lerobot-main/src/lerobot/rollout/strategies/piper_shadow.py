@@ -199,7 +199,12 @@ class PiperShadowStrategy(RolloutStrategy):
             or tuple(ctx.data.dataset_features["observation.state"]["names"]) != STATE_NAMES
         ):
             raise ValueError("PiPER column order mismatch")
-        self.log = ShadowLog(robot, ctx.runtime.cfg, cuda_graphs=policy.inference_graph is not None)
+        self.log = ShadowLog(
+            robot,
+            ctx.runtime.cfg,
+            cuda_graphs=policy.inference_graph is not None,
+            compact=self.execution and isinstance(ctx.runtime.shutdown_event, LinkedEvent),
+        )
         if self.config.visualize:
             from .piper_preview import ShadowPreview
 
@@ -262,7 +267,7 @@ class PiperShadowStrategy(RolloutStrategy):
         engine = self._require_engine()
         engine.resume()
         self.log.begin(robot)
-        if self.preview:
+        if self.preview and not self.execution:
             self.preview.history.clear()
         # Native CUDA conv1d can be faster on very short sequences. Limit this
         # choice to this session, including exception and interruption paths.

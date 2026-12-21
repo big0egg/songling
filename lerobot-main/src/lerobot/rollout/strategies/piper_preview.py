@@ -1,5 +1,7 @@
 """Four-panel shadow preview. Only display values are projected into screen coordinates."""
 
+import threading
+import time
 from collections import deque
 from collections.abc import Callable
 
@@ -13,6 +15,21 @@ BLUE = (66, 157, 255)
 YELLOW = (255, 206, 73)
 W, H = 480, 360
 KEY_COMMANDS = {"space": "/start", "r": "/reset", "q": "/stop", "escape": "/stop", "h": "/help"}
+LIVE_KEYS = KEY_COMMANDS | {"space": "/space", "p": "/toggle", "s": "/success", "f": "/failure"}
+LIVE_STATES = {
+    "ready": ("等待开始", "READY", "#a7b8c9"),
+    "running": ("推理执行", "RUNNING", GREEN),
+    "pausing": ("正在暂停", "STOPPING", "#ff9846"),
+    "paused": ("已暂停", "PAUSED", YELLOW),
+    "ending": ("正在结束", "ENDING", "#ff9846"),
+    "review": ("标记结果", "S / F", "#d5a0ff"),
+    "homing": ("正在回位", "HOMING", BLUE),
+    "stopping_home": ("中断回位", "STOPPING", "#ff9846"),
+    "home_paused": ("回位暂停", "R: HOME", YELLOW),
+    "saving": ("保存结果", "SAVING", BLUE),
+    "fault": ("故障锁定", "FAULT", RED),
+    "exit": ("退出中", "EXIT", YELLOW),
+}
 
 
 def label(image, text, x, y, color=INK, scale=0.49):
@@ -94,7 +111,12 @@ def render(sample, tcp, history, center, yaw, hz, scale, gpu, execution=False):
             "waiting": "RTC    Waiting for a fresh prediction",
             "starved": "RTC    Queue exhausted, restarting",
             "expired_chunk": "RTC    Expired prediction, restarting",
-        }.get(m.get("status"), "Ready    SPACE to start    /    H for help")
+        }.get(
+            m.get("status"),
+            "Live feedback    /    H for shortcuts"
+            if execution
+            else "Ready    SPACE to start    /    H for help",
+        )
         label(frame, message, 12, 2 * H + 53, GREEN)
         return frame
     network = "queued" if m["network_ms"] is None else f"{m['network_ms']:.1f} ms"
@@ -135,14 +157,26 @@ def _shortcut_panels(execution=False):
     names = (
         ("开始", "重置", "帮助", "旋转", "退出") if chinese else ("Start", "Reset", "Help", "Rotate", "Exit")
     )
+    if execution:
+        keys = ("Space", "P", "R", "S/F", "H", "Q/Esc")
+        names = (
+            ("开始/结束", "暂停/继续", "回位", "成功/失败", "帮助", "退出")
+            if chinese
+            else ("Start/end", "Pause/resume", "Home", "Result", "Help", "Exit")
+        )
     bars = {}
-    for active in (False, True):
+    for active in LIVE_STATES if execution else (False, True):
         bar = Image.new("RGB", (2 * W, 46), "#101e2c")
         draw = ImageDraw.Draw(bar)
         color = BLUE if active else GREEN
         states = ("等待开始", "推理中") if chinese else ("Ready", "Running")
+        if execution:
+            zh, en, color = LIVE_STATES[active]
+            text = zh if chinese else en
+        else:
+            text = states[active]
         draw.ellipse((16, 19, 24, 27), fill=color)
-        draw.text((33, 22), states[active], color, font, anchor="lm")
+        draw.text((33, 22), text, color, font, anchor="lm")
         x = 130
         for key, name in zip(keys, names, strict=True):
             width = int(draw.textlength(key, font)) + 18
@@ -150,7 +184,7 @@ def _shortcut_panels(execution=False):
             draw.text((x + width // 2, 22), key, "#f4f8fc", font, anchor="mm")
             x += width + 8
             draw.text((x, 22), name, INK, font, anchor="lm")
-            x += int(draw.textlength(name, font)) + 28
+            x += int(draw.textlength(name, font)) + (16 if execution else 28)
         bars[active, True] = bar.copy()
         hint = "单击画面激活按键" if chinese else "Click to focus"
         draw.text((2 * W - 16, 22), hint, YELLOW, font, anchor="rm")
@@ -170,6 +204,14 @@ def _shortcut_panels(execution=False):
         ("Left / Right", "旋转点云视角" if chinese else "Rotate point clouds", ""),
         ("H", "收起帮助，推理不暂停" if chinese else "Hide help, keep running", "/help"),
     ]
+    if execution:
+        entries = [
+            ("Space", "开始或结束本轮" if chinese else "Start / end trial", "/start /end"),
+            ("P", "暂停或重新推理" if chinese else "Pause / resume", "/pause /resume"),
+            ("R", "关节和夹爪回位" if chinese else "Home joints + gripper", "/reset"),
+            ("S / F", "标记成功或失败" if chinese else "Mark trial", "/success /failure"),
+            ("Q / Esc", "停止并退出" if chinese else "Stop and exit", "/stop"),
+        ]
     for y, (key, text, command) in enumerate(entries, 1):
         draw.text((24, 32 + y * 34), key, YELLOW, font, anchor="lm")
         draw.text((146, 32 + y * 34), text, INK, font, anchor="lm")
@@ -185,6 +227,10 @@ class ShadowPreview:
 
         self.window = tk.Tk()
         self.execution = execution
+        self._owner = threading.get_ident()
+        self._updates = deque(maxlen=1)
+        self._last_status = None
+        self._last_live = None
         self.window.title(
             "PiPER    |    FlowDP3    /    " + ("P02 LIVE CONTROL" if execution else "Live shadow")
         )
@@ -195,7 +241,8 @@ class ShadowPreview:
         self.window.bind("<Button-1>", lambda _: self.window.focus_set())
         self.window.bind("<KeyPress>", self._press)
         self.window.bind("<KeyRelease>", self._release)
-        self.window.bind("<FocusOut>", lambda _: self._clear_keys())
+        self.window.bind("<FocusOut>", lambda _: self._focus(False))
+        self.window.bind("<FocusIn>", lambda _: self._focus(True))
         self.window.bind("<Left>", lambda _: self.rotate(-0.15))
         self.window.bind("<Right>", lambda _: self.rotate(0.15))
         self.image = tk.Label(self.window, borderwidth=0)
@@ -215,11 +262,25 @@ class ShadowPreview:
         self._dispatch = dispatch
         bars, panel = _shortcut_panels(self.execution)
         self._bars = {state: ImageTk.PhotoImage(image) for state, image in bars.items()}
-        self._bar_state = (False, False)
+        self._bar_state = ("ready" if self.execution else False, False)
         self._bar = tk.Label(self.window, image=self._bars[self._bar_state], borderwidth=0)
         self._bar.pack(before=self.image)
         self._help_image = ImageTk.PhotoImage(panel)
         self._help = tk.Label(self.image, image=self._help_image, borderwidth=0)
+        if self.execution:
+            self._status = tk.Label(self.window, anchor="w", bg="#101e2c", fg="#dae6f1", padx=14, pady=5)
+            self._status.pack(fill="x")
+            self._focus(self.window.focus_get() is not None)
+
+    def _focus(self, active: bool) -> None:
+        if not active:
+            # Do not let a key held across a focus switch restart an arm on autorepeat.
+            held = [key for key, job in self._held.items() if job is None and key in ("space", "p", "r")]
+            self._clear_keys()
+            if self.execution:
+                self._held.update(dict.fromkeys(held))
+        if self.execution and self._dispatch is not None:
+            self._dispatch("/focus" if active else "/blur")
 
     def _stop(self) -> None:
         if self._dispatch is None:
@@ -229,7 +290,8 @@ class ShadowPreview:
 
     def _press(self, event) -> None:
         key = event.keysym.lower()
-        if key not in KEY_COMMANDS or event.state & (0x04 | 0x08 | 0x40):  # Ctrl, Alt, Super
+        commands = LIVE_KEYS if self.execution else KEY_COMMANDS
+        if key not in commands or event.state & (0x04 | 0x08 | 0x40):  # Ctrl, Alt, Super
             return
         if key in self._held:
             pending = self._held[key]
@@ -238,7 +300,7 @@ class ShadowPreview:
                 self._held[key] = None
             return
         self._held[key] = None
-        command = KEY_COMMANDS[key]
+        command = commands[key]
         if command == "/stop":
             self._stop()
         elif self._dispatch is not None:
@@ -262,15 +324,56 @@ class ShadowPreview:
         self._held.clear()
 
     def poll(self) -> None:
-        self.window.update()
+        if threading.get_ident() == self._owner:
+            self.window.update()
+
+    def refresh(self, session) -> None:
+        """Service Tk even when camera reads, drive confirmation or RTC block the worker."""
+        self.poll()
+        state = (session.phase, session.focused)
+        if state != self._bar_state:
+            self.history.clear()
+            self._bar.configure(image=self._bars[state])
+            self._bar_state = state
+        rec = session.recorder
+        scores = session.results
+        seconds = int(time.monotonic() - session.started) if session.episode else 0
+        total = scores["success"] + scores["failure"]
+        ratio = f"{scores['success'] / total:.0%}" if total else "--"
+        archive = (
+            "Save off"
+            if rec is None
+            else (
+                f"{rec.name}  {rec.count} frames  Queue {rec.capacity - len(rec.free)}/{rec.capacity}  Dropped {rec.dropped}"
+            )
+        )
+        text = session.message or (
+            f"{archive}   {seconds}s    S {scores['success']}   F {scores['failure']}   "
+            f"Aborted {scores['aborted']}   Success {ratio}     P is not an emergency stop"
+        )
+        if text != self._last_status:
+            self._status.configure(text=text)
+            self._last_status = text
+        if session.phase in ("homing", "stopping_home", "pausing", "ending") or (
+            session.phase == "running" and not session.running
+        ):
+            packet = session.robot.latest
+            if packet is not None and self._last_live is not packet:
+                self._last_live = packet
+                self.update(packet, None, 0.0)
+        elif self._updates:
+            self.update(*self._updates.popleft())
 
     def rotate(self, angle):
         self.yaw += angle
 
     def update(self, sample, tcp, hz):
+        if self.execution and threading.get_ident() != self._owner:
+            self._updates.append((sample, tcp, hz))
+            return
         from PIL import Image, ImageTk
 
-        if self._dispatch is not None:
+        if self._dispatch is not None and not self.execution:
             state = ("status" in sample.metrics, self.window.focus_get() is not None)
             if state != self._bar_state:
                 self._bar.configure(image=self._bars[state])

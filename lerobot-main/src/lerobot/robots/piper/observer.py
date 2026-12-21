@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Full, Queue
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, STATE_NAMES
 
@@ -16,7 +16,47 @@ from ..robot import Robot
 from .protection import PiperSDKLimits
 
 if TYPE_CHECKING:
+    from lerobot.cameras.realsense.rgbd_stream import HostClock
     from lerobot.processor.piper_geometry.observation import Observation
+
+
+def _warmup_rgbd(pipe: Any) -> tuple["HostClock", int]:
+    """Require a sustained stream of fresh, advancing RGB-D pairs before opening CAN."""
+    from lerobot.cameras.realsense.rgbd_stream import HostClock, frameset
+
+    clock = HostClock.now()
+    deadline = clock.mono_ns + 10_000_000_000
+    count = streak = 0
+    previous = None
+    reason = "waiting for D435i timestamps to settle"
+    while True:
+        frames = pipe.wait_for_frames(1000)
+        received = HostClock.now()
+        count += 1
+        if received.mono_ns >= deadline:
+            raise TimeoutError(f"D435i warmup timed out after {count} pairs: {reason}")
+        # Global time fluctuates during startup. Discard two seconds at the
+        # configured 30 Hz, then validate a full second using the live checks.
+        if count <= 60:
+            clock = received
+            continue
+        try:
+            meta = frameset(frames, clock, received).metadata
+            if not -10_000_000 <= received.wall_ns - meta["color_source_ns"] <= 200_000_000:
+                raise ValueError("stale RGB frame")
+            keys = ("color_frame", "depth_frame", "color_source_ns", "depth_source_ns")
+            if previous is not None and any(meta[k] <= previous[k] for k in keys):
+                raise ValueError("repeated or regressing RGB-D pair")
+        except ValueError as exc:
+            reason = str(exc)
+            streak = 0
+            previous = None
+            clock = received
+            continue
+        previous = meta
+        streak += 1
+        if streak == 30:
+            return received, count
 
 
 @RobotConfig.register_subclass("piper_observer")
@@ -38,6 +78,7 @@ class PiperObserver(Robot):
         self.config = config
         self._resources = None
         self.sample = None
+        self.latest = None
         self.gpu_geometry = None
         self.root = config.output / datetime.now().strftime(f"{self.log_prefix}_%Y%m%d_%H%M%S_%f")
         self._pending = Queue(maxsize=1)
@@ -79,7 +120,6 @@ class PiperObserver(Robot):
     def connect(self, calibrate: bool = False) -> None:
         from calibration.d435i import camera
 
-        from lerobot.cameras.realsense.rgbd_stream import HostClock
         from lerobot.scripts.piper_monitor import _link
 
         if self.is_connected:
@@ -94,11 +134,11 @@ class PiperObserver(Robot):
             pipe, meta = resources.enter_context(camera(self.workspace.camera["serial"]))
             if meta != self.workspace.camera:
                 raise ValueError("D435i serial or calibration differs from training")
-            for _ in range(30):
-                pipe.wait_for_frames(2000)
-            clock = HostClock.now()
+            clock, warmup_pairs = _warmup_rgbd(pipe)
             self.bus = resources.enter_context(self._open_bus(clock.offset))
-            (self.root / "clock.json").write_text(json.dumps({"offset_ns": clock.offset}))
+            (self.root / "clock.json").write_text(
+                json.dumps({"offset_ns": clock.offset, "warmup_pairs": warmup_pairs})
+            )
             worker = threading.Thread(target=self._read, args=(pipe, clock), name="piper-rgbd", daemon=True)
             worker.start()
             resources.callback(self._stop_reader, worker)
@@ -111,6 +151,7 @@ class PiperObserver(Robot):
             raise RuntimeError("D435i reader failed to stop")
 
     def _publish(self, packet: "Observation") -> None:
+        self.latest = packet  # The UI can display fresh frames while the control worker homes.
         try:
             self._pending.put_nowait(packet)
         except Full:

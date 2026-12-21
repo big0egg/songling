@@ -315,6 +315,9 @@ def test_rollout_yaml_to_shadow_log_without_hardware(tmp_path, monkeypatch, mode
     from lerobot.rollout.strategies.piper_shadow import PiperShadowStrategy
     from test_piper_recording import fixture_workspace
 
+    # The CLI caches paths and overrides in module globals. Scope them to this invocation.
+    monkeypatch.setattr(parser, "_config_path_args", {})
+    monkeypatch.setattr(parser, "_config_yaml_overrides", {})
     profile = fixture_workspace().profile
     del profile["calibration_id"]
     profile.update(

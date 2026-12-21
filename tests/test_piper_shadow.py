@@ -9,13 +9,94 @@ from lerobot.datasets.piper.sampling import ActionSampling
 from lerobot.inference import SyncInferenceConfig
 from lerobot.policies import FlowDP3Config
 from lerobot.robots import make_robot_from_config
-from lerobot.robots.piper.observer import PiperObserver, PiperObserverConfig
+from lerobot.robots.piper.observer import (
+    PiperObserver,
+    PiperObserverConfig,
+    _warmup_rgbd,
+)
 from lerobot.rollout.configs import BaseStrategyConfig, PiperShadowStrategyConfig
 from lerobot.rollout.strategies.factory import create_strategy
 from lerobot.rollout.strategies.piper_metrics import METRICS, _plot, summarize
 from lerobot.rollout.strategies.piper_shadow import PiperShadowStrategy, validate_shadow
 from lerobot.scripts.piper_monitor import _link
 from lerobot.scripts.piper_record import PassiveLog
+
+
+@pytest.mark.parametrize(
+    "glitch", [None, "stale_depth", "future_rgb", "duplicate", "domain", "clock"]
+)
+def test_camera_warmup_uses_consecutive_fresh_pairs(glitch, monkeypatch):
+    from lerobot.cameras.realsense.rgbd_stream import HostClock
+    from test_piper_recording import fake_frameset
+
+    frames = fake_frameset(0)
+    rgb, depth = frames.get_color_frame(), frames.get_depth_frame()
+    index = 0
+
+    def read(_timeout):
+        nonlocal index
+        index += 1
+        for sensor in (rgb, depth):
+            sensor.get_frame_timestamp_domain.return_value = (
+                "timestamp_domain.global_time"
+            )
+            sensor.get_timestamp.return_value = index * 33.0
+            sensor.get_frame_number.return_value = index
+        if index <= 60 or (index == 89 and glitch == "stale_depth"):
+            depth.get_timestamp.return_value -= 500
+        if index == 89:
+            if glitch == "future_rgb":
+                rgb.get_timestamp.return_value += 100
+            elif glitch == "duplicate":
+                rgb.get_frame_number.return_value -= 1
+            elif glitch == "domain":
+                depth.get_frame_timestamp_domain.return_value = "hardware_clock"
+        return frames
+
+    def now():
+        t = index * 33_000_000 + 31_000_000
+        step = 3_000_000 if index >= 89 and glitch == "clock" else 0
+        return HostClock(t + step, t)
+
+    monkeypatch.setattr(HostClock, "now", staticmethod(now))
+    clock, count = _warmup_rgbd(SimpleNamespace(wait_for_frames=read))
+    assert clock == now()
+    assert count == index == (119 if glitch else 90)
+
+
+def test_camera_warmup_timeout_closes_camera_before_can(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from lerobot.cameras.realsense.rgbd_stream import HostClock
+
+    robot = PiperObserver(PiperObserverConfig(output=tmp_path))
+    robot.workspace = SimpleNamespace(camera={"serial": "fake"})
+    robot._open_bus = Mock(side_effect=AssertionError("unexpected CAN access"))
+    closed = Mock()
+    ticks = iter(range(0, 11_000_000_000, 100_000_000))
+
+    @contextmanager
+    def camera(_serial):
+        empty = SimpleNamespace(
+            get_color_frame=lambda: None, get_depth_frame=lambda: None
+        )
+        pipe = SimpleNamespace(wait_for_frames=lambda timeout: empty)
+        try:
+            yield pipe, robot.workspace.camera
+        finally:
+            closed()
+
+    monkeypatch.setattr("calibration.d435i.camera", camera)
+    monkeypatch.setattr("lerobot.scripts.piper_monitor._link", Mock())
+    monkeypatch.setattr("lerobot.robots.piper.observer.PiperSDKLimits", Mock())
+    monkeypatch.setattr(
+        HostClock, "now", staticmethod(lambda: HostClock(0, next(ticks)))
+    )
+    with pytest.raises(TimeoutError, match="missing RGB-D pair"):
+        robot.connect()
+    robot._open_bus.assert_not_called()
+    closed.assert_called_once()
+    assert not robot.is_connected
 
 
 def config():

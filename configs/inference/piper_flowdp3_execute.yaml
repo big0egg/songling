@@ -4,6 +4,10 @@ robot:
   allow_motion: false
   speed_percent: 10
   gripper_effort: null
+  # R requires a site-validated six-joint target and gripper opening.
+  home_joint_deg: null
+  home_gripper_width_mm: null
+  home_speed_percent: 10
   interface: can0
   workspace: data/runs/v03/workspace.json
   output: data/inference
@@ -13,6 +17,9 @@ strategy:
   type: piper
   task_id: 0
   visualize: true
+  pause_on_focus_loss: true
+  save_episode: true
+  save_queue_capacity: 16
   warmup: 5
   use_cudnn: false
   gpu_geometry: true
@@ -30,6 +37,7 @@ inference:
 device: cuda
 fps: 10
 interactive: true
+duration: 0
 tf32: false
 return_to_initial_position: false
 play_sounds: false

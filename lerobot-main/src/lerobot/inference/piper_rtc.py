@@ -74,6 +74,9 @@ class PiperRTCInferenceEngine(RTCInferenceEngine):
         """Invalidate the selected step along with the queue."""
         self._aligned = None
         super().reset()
+        with self._runtime.lock:
+            self._latest = None
+            self._first_use = False
 
     def pause(self) -> None:
         """Prevent a pending step from surviving a pause."""

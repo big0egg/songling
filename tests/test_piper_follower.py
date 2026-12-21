@@ -284,6 +284,9 @@ def test_reject_external_commands_and_controller_faults(key, data):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
     """Through the public loader, RTC and unmodified send_action, using only simulated IO."""
+    # draccus keeps YAML paths globally. Do not replace the next test's in-memory policy.
+    monkeypatch.setattr(parser, "_config_path_args", {})
+    monkeypatch.setattr(parser, "_config_yaml_overrides", {})
     from lerobot.processor.piper_geometry.calibration import digest
     from test_piper_recording import fixture_workspace
 

@@ -40,6 +40,7 @@ from lerobot.inference import (
 from lerobot.utils.stdin_input import StdinCommandListener
 from lerobot.utils.utils import log_say
 
+from .configs import PiperStrategyConfig
 from .controller import AskResult, RolloutController, RolloutEvent
 
 if TYPE_CHECKING:
@@ -133,7 +134,13 @@ class InteractiveSession:
         ctx: RolloutContext,
         input_stream: IO[str] | None = None,
     ) -> None:
-        self.controller = RolloutController(strategy, ctx, on_event=self._on_event)
+        live_piper = isinstance(strategy.config, PiperStrategyConfig)
+        if live_piper:
+            from .strategies.piper_session import PiperSession
+
+            self.controller = PiperSession(strategy, ctx, on_event=self._on_event, report=self._print)
+        else:
+            self.controller = RolloutController(strategy, ctx, on_event=self._on_event)
         self._runtime = ctx.runtime
         self._prediction_only = strategy.config.prediction_only
         self._lifecycle_only = strategy.config.lifecycle_only
@@ -142,6 +149,23 @@ class InteractiveSession:
 
         # name -> (handler, argument hint, help line); /help and the banner render from this table.
         self._commands: dict[str, tuple[Callable[[InteractiveCommand], None], str, str]]
+        if live_piper:
+            self._commands = {
+                name: (self._cmd_piper, "", description)
+                for name, description in {
+                    "start": "start a new P02 execution",
+                    "end": "stop this trial for labelling",
+                    "pause": "pause without homing",
+                    "resume": "resume from a new observation",
+                    "reset": "move to configured home and gripper opening",
+                    "success": "mark trial successful",
+                    "failure": "mark trial failed",
+                    "stop": "stop motion requests, save and exit",
+                }.items()
+            }
+            self._commands["help"] = (self._cmd_help, "", "show this help")
+            strategy.bind_interactive_commands(self._piper_key)
+            return
         if self._lifecycle_only:
             self._commands = {
                 "start": (self._cmd_start, "", "start a fresh prediction run"),
@@ -149,9 +173,6 @@ class InteractiveSession:
                 "stop": (self._cmd_stop, "", "save the logs and exit"),
                 "help": (self._cmd_help, "", "show this help"),
             }
-            if not self._prediction_only:
-                self._commands["start"] = (self._cmd_start, "", "enable P02 and run the policy")
-                self._commands["reset"] = (self._cmd_reset, "", "end target dispatch without homing")
             strategy.bind_interactive_commands(self._handle_line)
             return
         self._commands = {
@@ -301,6 +322,15 @@ class InteractiveSession:
         self._print("Input stream closed — stopping the session.")
         self.controller.stop()
 
+    def _cmd_piper(self, cmd: InteractiveCommand) -> None:
+        if not self.controller.command(cmd.name):
+            self._print(self.controller.message or f"Ignored /{cmd.name} while {self.controller.phase}")
+
+    def _piper_key(self, command: str) -> None:
+        # Focus and toggles are local GUI events, never terminal aliases.
+        if command != "/help":
+            self.controller.command(command.removeprefix("/"))
+
     def _cmd_start(self, cmd: InteractiveCommand) -> None:
         if self.controller.start():
             return
@@ -425,7 +455,7 @@ class InteractiveSession:
         if self._prediction_only:
             return f"Prediction only (TX disabled). Waiting for /start.\n{self._render_help()}"
         if self._lifecycle_only:
-            return f"P02 LIVE CONTROL. /start permits motion.\n{self._render_help()}"
+            return f"P02 LIVE CONTROL. /start, /resume and /reset permit motion.\n{self._render_help()}"
         return (
             f"{_BANNER_RULE}\n"
             "Interactive rollout session — the robot will NOT move until you type /start.\n"

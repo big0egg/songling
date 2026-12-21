@@ -73,12 +73,17 @@ def _save(path: Path, data: dict) -> None:
 
 
 class ShadowLog:
-    def __init__(self, robot, cfg, *, cuda_graphs: bool):
+    def __init__(self, robot, cfg, *, cuda_graphs: bool, compact: bool = False):
         self.root = robot.root
         self.started = None
         self.segment = 0
         self.count = 0
         self.overwritten = 0
+        self.on_row = None
+        self.stream = None
+        self.refill_samples = deque(maxlen=100)
+        if compact:
+            return  # The live session writes only four data streams via PiperRecorder.
         _save(
             self.root / "metadata.json",
             {
@@ -140,10 +145,15 @@ class ShadowLog:
             queue_exhaustions=self.exhaustions,
             recent_refill_ms=stats(list(self.refill_samples)) or None,
         )
-        self.stream.write(json.dumps(row, allow_nan=False) + "\n")
+        if self.on_row is not None:
+            self.on_row(row)
+        if self.stream is not None:
+            self.stream.write(json.dumps(row, allow_nan=False) + "\n")
         self.count += int(row["status"] in ("valid", "expired"))
 
     def finish(self, robot) -> None:
+        if self.stream is None:
+            return
         self.stream.close()
         with (self.root / "predictions.jsonl").open() as f:
             rows = [json.loads(line) for line in f]

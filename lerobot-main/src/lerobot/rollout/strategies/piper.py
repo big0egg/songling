@@ -3,6 +3,7 @@
 import json
 import math
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from lerobot.common.piper import STATE_NAMES
@@ -41,6 +42,7 @@ class PiperStrategy(PiperShadowStrategy):
     """Share the camera slot loop, warmup and diagnostics with the read-only observer."""
 
     execution = True
+    on_preflight: Callable[[], None] | None = None
 
     def run(self, ctx: RolloutContext) -> None:
         robot = ctx.hardware.robot_wrapper.inner
@@ -54,6 +56,8 @@ class PiperStrategy(PiperShadowStrategy):
             if ctx.runtime.shutdown_event.is_set():
                 return
             ctx.hardware.robot_wrapper.get_observation()
+            if self.on_preflight is not None and robot.sample.metrics["planned_ns"] >= start:
+                self.on_preflight()
             if self.preview:
                 self.preview.poll()
             sample = robot.sample

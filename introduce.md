@@ -251,7 +251,7 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
 
 切换接线前结束单臂测试。双臂按第 1 节开启 **硬件只听**，省略 `--robot.single_arm=true`，运行 `lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml`。使用同一个 Conda 环境、工作目录和 `PYTHONPATH`。相机被占用时先退出录制或预览程序。P01 目标不作为模型输入。
 
-### PiPER 交互推理
+### PiPER 只预测窗口
 
 [推理配置](configs/inference/piper_flowdp3.yaml) 默认启用 `interactive: true`。PiPER 复用 LeRobot 的 [InteractiveSession](lerobot-main/src/lerobot/rollout/interactive.py) 和 [RolloutController](lerobot-main/src/lerobot/rollout/controller.py)。程序只加载和预热一次模型。等待时相机与 CAN 持续采集，四画面继续刷新，模型不生成新的预测。
 
@@ -265,7 +265,7 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
 | H | `/help` | 在画面上展开或收起快捷键说明。显示帮助期间推理继续运行 |
 | ← 或 → | — | 旋转下方两幅点云图 |
 
-PiPER 会话只注册这四条终端命令，不提供语言任务、问答或自动规划功能。以上操作均不发动作、位置保持、回位或急停指令。关闭窗口或在终端按 Ctrl+C 也会退出整个会话。关闭标准输入同样会退出，请保持终端打开。
+只预测会话只注册这四条终端命令，不提供语言任务、问答或自动规划功能。以上操作均不发动作、位置保持、回位或急停指令。关闭窗口或在终端按 Ctrl+C 也会退出整个会话。关闭标准输入同样会退出，请保持终端打开。真机的空格、R 和失焦行为见[真机按键](#piper-live-keys)。
 
 想在启动后直接预测，可追加 `--interactive=false`。此时 `--duration=60` 表示运行 60 秒后退出程序。
 
@@ -342,9 +342,45 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
    ```
 
 3. 连接、预热和等待阶段均不发送控制帧。**按空格或输入 `/start` 会启动真机执行。** 程序检查启动后的新观测，按需使能并核实六轴反馈，进入 CAN MOVE J，默认速度比例为 10%。关节和夹爪由 PiPER SDK V3 编码和限幅，程序不改写控制器速度上限或碰撞等级。
-4. R 结束本轮，Q 或 Esc 退出。发现控制器故障、外部控制指令、过期动作或发送失败时中止，已提交的帧无法撤回。**结束、断开或中止均不发送回位、失能、保持或急停指令。** 无法由此保证机械臂立即停止或保持原位，现场应保留独立急停手段。
+4. 回位前在执行 YAML 的 `robot` 下填写 `home_joint_deg`（按 J1 到 J6 排列的六个角度，单位 °）和 `home_gripper_width_mm`（夹爪开度，单位 mm）。两项默认均为 `null`，R 不可用。只填一项、数值无效或目标会被 SDK 限幅时拒绝配置。`home_speed_percent` 默认为 10。先核实当前负载、整个关节运动路径和恢复开度时物体的落点。程序直接发送关节目标，未实现避障规划。
 
-正式执行日志位于 `data/inference/execution_日期_时间/`。`submitted_ids` 逐帧记录提交进度，`sent_action` 从整组已提交的 SDK 报文解码。`response_ns`、`feedback_action` 和 `tracking_error` 取发送后的首组反馈。判断最终到位还需看后续反馈和控制器状态。
+<a id="piper-live-keys"></a>
+
+#### 真机按键与操作顺序
+
+[交互控制](lerobot-main/src/lerobot/rollout/strategies/piper_session.py)沿用 LeRobot 的模型和 RTC 工作线程。执行 YAML 默认 `duration: 0`，一轮持续到手动结束或异常中止。四画面窗口获得焦点后直接按键。窗口失焦默认请求暂停，重新获得焦点不会启动运动。打开窗口时，启动、恢复和回位命令也要求窗口有焦点。无窗口运行时仅有终端命令，无法检测窗口失焦。
+
+| 按键 | 终端命令 | 真机行为 |
+|---|---|---|
+| 空格 | `/start` 或 `/end` | 等待时启动新实验。推理中或已暂停时结束本轮，停稳后进入结果标记 |
+| P | `/pause` 或 `/resume` | 推理时请求暂停。确认暂停后再按 P，保留实验编号，丢弃旧队列、未完成预测与引导前缀，从新观测开始 |
+| R | `/reset` | 等待、已暂停、等待标记或回位暂停时可用。先确认六轴到位，再恢复并验证夹爪开度。到位后等待新的空格 |
+| S / F | `/success` 或 `/failure` | 仅在等待标记时生效。保存结果后回到等待，不自动回位 |
+| H、左右方向键 | `/help`、窗口方向键 | 显示帮助、旋转点云，操作不会暂停运动 |
+| Q / Esc | `/stop` | 撤销下发权限，结束会话并等待后台保存。关窗、标准输入关闭也会退出 |
+
+- **暂停后继续**。按 P，等待“已暂停”。确认现场允许继续后再按 P。暂停期间继续采集和保存观测。
+- **暂停后重来**。按 P，确认已暂停后按 R。未标记的实验计入 `aborted`。回位完成后按空格开启新实验。运行中或正在暂停时按 R 会被忽略，没有延迟执行的回位请求。回位期间 P 或失焦会中断回位，确认暂停后仅 R 可重新回位。
+- **完成实验**。空格结束，等待停稳，按 S 或 F。若希望回到初始位置，再按 R。成功率仅按本次会话中明确标记的成功与失败计算。
+
+**P 是软件暂停，现场须保留独立急停措施。** 已经提交的报文无法撤回。程序先撤销新目标权限。若有待停运动，使用 [SDK 规划控制](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/interface/piper_interface_v2.py) 请求暂停和终止当前规划，不发送继续旧轨迹、故障复位或失能指令。检查新鲜反馈、控制器到位标志、关节速度、角度与夹爪开度稳定性，持续 200 ms 才确认，2 秒内无法确认则故障退出。停止距离和实时 MOVE J 对规划指令的响应尚未在本机实测。不得仅凭软件暂停进入运动区域。硬件故障、外部控制、部分发送失败或过期目标会终止会话，不自动回位或恢复。
+
+#### 实验数据
+
+默认 `strategy.save_episode: true`。每次新实验按任务递增编号，目录为 `data/inference/task_000_pick_place/episode_000001/` 等。暂停与恢复留在同一目录，等待下一轮和回位动作不写入实验。正式交互执行只归档以下四类数据以及对齐和判读所需的元数据。
+
+| 文件 | 内容 |
+|---|---|
+| `frames.parquet` | `state` 为 23 维同步反馈，`action` 为实际完整提交的 7 维 SDK 限幅目标，关节角用 rad，长度用 m，元素类型为 float32 |
+| `rgb/000000.png` | 640 × 480 原始 RGB，按 `frame_index` 关联 |
+| `depth/000000.png` | 同编号 16 位 Z16 原始深度，乘 `depth_scale_m` 转为米 |
+| `metadata.json` | 任务、权重路径、标定 ID、字段顺序、数量、暂停次数和结果。结果为 `success`、`failure`、`aborted` 或 `fault`。写入中的目录标识为 `incomplete` |
+
+`planned_ns` 是 10 Hz 控制时隙，`rgb_ns`、`depth_ns` 是对应图像时间。`state_ns` 对应反馈插值的深度时刻，`action_ns` 为整组命令提交完成时间，均为主机单调时钟纳秒。动作提交无法证明机械臂到位。初次等待、暂停、无动作或部分提交时，`action` 和 `action_ns` 为空，`action_valid=false`。通过 `phase`、`image_valid` 和 `error` 检查各帧。无有效状态时 `state` 为空，不用相邻帧填补。
+
+[后台写入进程](lerobot-main/src/lerobot/rollout/strategies/piper_recorder.py)采用共享内存，默认 `strategy.save_queue_capacity: 16`，约占 23.4 MiB 图像缓冲。图像缓冲满时保留状态和动作，缺失的图像对计入 `dropped_images`。整时隙缺口计入 `missing_slots`。写入失败或行数据队列耗尽会中止并报错。归档完成后再读取 Parquet。未保存点云、候选动作块或 MP4，当前版本未改动 `visual/`。
+
+离线验证可在项目根目录执行 `python -m pytest -q tests/test_piper_session.py tests/test_piper_recorder.py`。CUDA 对照用例读取本机归档，使用模拟总线。加 `-s -k cuda_archive_interaction` 查看开启和关闭保存时的模拟提交延迟。
 
 #### 没有训练权重时验证下发链路
 

@@ -393,6 +393,29 @@ def make_context(robot, rows, ws, observe):
     )
 
 
+def fixture_inputs(empty_table=False):
+    """Verify the archived task and workspace before creating any hardware transport."""
+    meta, ws, rows = review(EPISODE)
+    ws.require_real()
+    if (
+        meta["outcome"] != "success"
+        or meta["episode_id"] != EPISODE.name
+        or meta["task_id"] != 0
+        or meta["calibration_id"]
+        != json.loads(Path("data/runs/v03/workspace.json").read_text())[
+            "calibration_id"
+        ]
+    ):
+        raise ValueError("episode or workspace mismatch")
+    if empty_table:
+        # Test-only geometry copy. Never update the recording or the training workspace.
+        profile = {k: v for k, v in ws.profile.items() if k != "calibration_id"}
+        profile["crop"] = profile["crop"] | {"voxel_size": 0.007}
+        profile["calibration_id"] = digest(profile)
+        ws = Workspace(profile)
+    return meta, ws, rows
+
+
 def run(
     *,
     count=1,
@@ -412,24 +435,7 @@ def run(
         raise ValueError("joint-only checks must not control the gripper")
     if not torch.cuda.is_available():
         raise RuntimeError("use lerobot-cuda on the CUDA host")
-    meta, ws, rows = review(EPISODE)
-    ws.require_real()
-    if (
-        meta["outcome"] != "success"
-        or meta["episode_id"] != EPISODE.name
-        or meta["task_id"] != 0
-        or meta["calibration_id"]
-        != json.loads(Path("data/runs/v03/workspace.json").read_text())[
-            "calibration_id"
-        ]
-    ):
-        raise ValueError("episode or workspace mismatch")
-    if empty_table:
-        # Test-only geometry copy. Never update the recording or the training workspace.
-        profile = {k: v for k, v in ws.profile.items() if k != "calibration_id"}
-        profile["crop"] = profile["crop"] | {"voxel_size": 0.007}
-        profile["calibration_id"] = digest(profile)
-        ws = Workspace(profile)
+    meta, ws, rows = fixture_inputs(empty_table)
     targets = selected(rows, 60 if gripper else 12, 6 if gripper else count)
     if observe:
         robot = PiperObserver(PiperObserverConfig(single_arm=True, output=output))
@@ -446,6 +452,8 @@ def run(
         robot.rows = rows
     ctx = make_context(robot, rows, ws, observe)
     strategy = (PreviewRun if observe else FiniteRun)(ctx.runtime.cfg.strategy)
+    # The first frameset may fail before strategy.setup initializes either handle.
+    strategy.log = strategy.preview = None
     print("Test frames", [i for i, _ in targets], "logs", robot.root, flush=True)
     robot.connect()
     try:

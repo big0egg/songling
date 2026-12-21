@@ -111,6 +111,13 @@ class PiperStrategyConfig(PiperShadowStrategyConfig):
     """P02 control via the same slot-aligned FlowDP3 worker and preview."""
 
     prediction_only: ClassVar[bool] = False
+    pause_on_focus_loss: bool = True
+    save_episode: bool = True
+    save_queue_capacity: int = 16
+
+    def __post_init__(self) -> None:
+        if type(self.save_queue_capacity) is not int or not 1 <= self.save_queue_capacity <= 128:
+            raise ValueError("save_queue_capacity must be in [1, 128]")
 
 
 @RolloutStrategyConfig.register_subclass("base")

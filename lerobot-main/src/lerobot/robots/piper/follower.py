@@ -10,6 +10,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
+import numpy as np
+
 from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES
 
 from ..config import RobotConfig
@@ -21,12 +23,19 @@ _JOINT_IDS = (0x155, 0x156, 0x157)
 _ENCODER_LOCK = threading.Lock()
 
 
+class MotionCancelledError(PermissionError):
+    """A user revoked permission before any part of a target was sent."""
+
+
 @RobotConfig.register_subclass("piper_follower")
 @dataclass(kw_only=True)
 class PiperFollowerConfig(PiperObserverConfig):
     allow_motion: bool = False
     speed_percent: int = 10
     gripper_effort: int | None = None  # SDK units of 0.001 N m. None omits gripper TX.
+    home_joint_deg: list[float] | None = None
+    home_gripper_width_mm: float | None = None
+    home_speed_percent: int = 10
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -36,6 +45,19 @@ class PiperFollowerConfig(PiperObserverConfig):
             type(self.gripper_effort) is not int or not 0 <= self.gripper_effort <= 5000
         ):
             raise ValueError("gripper_effort must be in [0, 5000] SDK units")
+        if type(self.home_speed_percent) is not int or not 1 <= self.home_speed_percent <= 100:
+            raise ValueError("home_speed_percent must be an integer in [1, 100]")
+        if (self.home_joint_deg is not None or self.home_gripper_width_mm is not None) and (
+            self.home_joint_deg is None
+            or len(self.home_joint_deg) != 6
+            or self.home_gripper_width_mm is None
+            or not all(
+                type(v) in (int, float) and math.isfinite(v)
+                for v in (*self.home_joint_deg, self.home_gripper_width_mm)
+            )
+            or self.home_gripper_width_mm < 0
+        ):
+            raise ValueError("home requires six finite angles and a nonnegative gripper width")
 
     def require_motion(self) -> None:
         if self.single_arm is not True or self.allow_motion is not True:
@@ -96,6 +118,12 @@ class PiperFollower(PiperObserver):
         self._cancel: Callable[[], bool] | None = None
         self._last_slot = -1
         self._failed = False
+        self._tx_lock = threading.Lock()
+        self._motion_pending = False
+        self._pause_ns = 0
+        self._homing = False
+        self._configured_once = False
+        self._stop_frames: list[tuple[int, bytes]] = []
 
     def _open_bus(self, offset: int) -> ControlBus:
         self.config.require_motion()
@@ -103,10 +131,12 @@ class PiperFollower(PiperObserver):
 
     def _check(self) -> None:
         self.config.require_motion()
-        if not self.is_connected or self._failed or self._cancel is None or self._cancel():
+        if not self.is_connected or self._failed or self._cancel is None:
             raise PermissionError("no active P02 control session")
         if self._failure or self.bus.failure:
             raise RuntimeError("P02 observation failure") from (self._failure or self.bus.failure)
+        if self._cancel():
+            raise MotionCancelledError("P02 motion revoked")
 
     def configure(self) -> None:
         """Called only on deliberate start, after policy warmup. Confirm fresh drive replies."""
@@ -115,7 +145,9 @@ class PiperFollower(PiperObserver):
         latest = self.bus.snapshot()[-1]
         if latest.reason:
             raise RuntimeError("incomplete initial P02 feedback")
-        _, enabled = self.bus.status()
+        status, enabled = self.bus.status()
+        if self._stop_frames:
+            self._check_idle_status(status, enabled)
         if not enabled:
             self._control(0x471, lambda sdk: sdk.EnableArm(7))
             since = time.monotonic_ns()
@@ -129,7 +161,9 @@ class PiperFollower(PiperObserver):
             lambda sdk: sdk.MotionCtrl_2(
                 ctrl_mode=1,
                 move_mode=1,
-                move_spd_rate_ctrl=self.config.speed_percent,
+                move_spd_rate_ctrl=self.config.home_speed_percent
+                if self._homing
+                else self.config.speed_percent,
                 is_mit_mode=0,
             ),
         )
@@ -138,14 +172,16 @@ class PiperFollower(PiperObserver):
             self._check()
             status, enabled = self.bus.status(since=since)
             if enabled and status[0] == status[2] == 1:
+                self._configured_once = True
                 return
             time.sleep(0.005)
         raise TimeoutError("P02 did not confirm all six drives enabled and CAN MOVE J")
 
     def _control(self, key: int, encode: Callable) -> None:
         (frame,) = _encode((key,), encode)
-        self._check()
-        self.bus.send(*frame)
+        with self._tx_lock:
+            self._check()
+            self.bus.send(*frame)
 
     @contextmanager
     def control(self, cancelled: Callable[[], bool]) -> Iterator[None]:
@@ -157,6 +193,8 @@ class PiperFollower(PiperObserver):
             self.configure()
             self._active = True
             yield
+        except MotionCancelledError:
+            raise
         except BaseException:
             self._failed = True
             raise
@@ -203,24 +241,168 @@ class PiperFollower(PiperObserver):
         if sample.reason:
             raise RuntimeError("incomplete P02 feedback at dispatch")
         row["submitted_ids"] = []
+        self._send_targets(frames, row)
+        row.update(sent_action=applied, sent_ns=time.monotonic_ns())
+        return applied
+
+    def _send_targets(self, frames: list[tuple[int, bytes]], row: dict) -> None:
         try:
             for key, data in frames:
-                status, enabled = self.bus.status()
-                row["controller_status"] = status.hex()
-                if not enabled or status[0] != 1 or status[2] != 1:
-                    raise RuntimeError("P02 lost enable or CAN MOVE J")
-                self._check()
-                now = time.monotonic_ns()
-                if now >= row["deadline_ns"]:
-                    raise TimeoutError("P02 slot expired at dispatch")
-                row.setdefault("send_ns", now)
-                self.bus.send(key, data)
-                row["submitted_ids"].append(key)
+                # Serialize each individual frame with the urgent stop path. A revoked
+                # group is never completed by a later step.
+                with self._tx_lock:
+                    self._write_target(key, data, row)
+        except MotionCancelledError as exc:
+            if row["submitted_ids"]:
+                self._failed = True
+                raise RuntimeError("partial P02 target interrupted") from exc
+            raise
         except BaseException:
             self._failed = True
             raise
-        row.update(sent_action=applied, sent_ns=time.monotonic_ns())
-        return applied
+
+    def _write_target(self, key: int, data: bytes, row: dict) -> None:
+        status, enabled = self.bus.status()
+        row["controller_status"] = status.hex()
+        if not enabled or status[0] != 1 or status[2] != 1:
+            raise RuntimeError("P02 lost enable or CAN MOVE J")
+        self._check()
+        now = time.monotonic_ns()
+        if now >= row["deadline_ns"]:
+            raise TimeoutError("P02 slot expired at dispatch")
+        row.setdefault("send_ns", now)
+        self._motion_pending = True
+        self.bus.send(key, data)
+        row["submitted_ids"].append(key)
+
+    def prepare_interaction(self) -> None:
+        """Pre-encode V3 stop requests without sending or enabling anything."""
+
+        def stop(sdk) -> None:
+            sdk.MotionCtrl_1(track_ctrl=1)  # Pause the plan.
+            sdk.MotionCtrl_1(track_ctrl=6)  # Terminate it. Never continue a saved trajectory.
+
+        self._stop_frames = _encode((0x150, 0x150), stop)
+        if [data for _, data in self._stop_frames] != [bytes([0, i]) + bytes(6) for i in (1, 6)]:
+            raise RuntimeError("unexpected PiPER SDK track control encoding")
+        if self.config.home_joint_deg is not None:
+            self._home_target()
+
+    def request_pause(self) -> None:
+        """Call only AFTER revoking the current segment. Never wait for images or RTC here."""
+        with self._tx_lock:
+            if not self._motion_pending or self._pause_ns:
+                return
+            self.config.require_motion()
+            if not self._stop_frames or not self.is_connected or self.bus.failure:
+                raise RuntimeError("cannot request P02 planning stop")
+            self._pause_ns = time.monotonic_ns()
+            for frame in self._stop_frames:
+                self.bus.send(*frame)
+
+    def _check_idle_status(self, status: bytes, enabled: bool) -> None:
+        if self._configured_once and (not enabled or status[0] != 1 or status[2] != 1):
+            raise RuntimeError("lost P02 enable or control mode between segments")
+        if status[4] != 0:
+            raise RuntimeError("P02 still reports motion before a new segment")
+
+    def check_idle(self) -> None:
+        """Losing a drive while paused is a fault. Never silently re-enable on resume."""
+        if self._configured_once:
+            self._check_idle_status(*self.bus.status())
+
+    def confirm_pause(self, on_wait: Callable[[], None] | None = None) -> None:
+        """Finish a revoked segment. Submission alone cannot establish standstill."""
+        self.request_pause()
+        if self._pause_ns:
+            self._wait_still(timeout=2.0, on_wait=on_wait)
+            with self._tx_lock:
+                self._motion_pending = False
+                self._pause_ns = 0
+
+    def _wait_still(
+        self,
+        *,
+        timeout: float,
+        angles: np.ndarray | None = None,
+        width: float | None = None,
+        on_wait: Callable[[], None] | None = None,
+    ) -> None:
+        start = time.monotonic_ns()
+        first = None
+        last = start
+        while time.monotonic_ns() - start < timeout * 1e9:
+            if angles is not None:
+                self._check()
+            if on_wait is not None:
+                on_wait()
+            status, enabled = self.bus.status()
+            actual = self.bus.snapshot()[-1]
+            if actual.reason or not enabled or status[0] != 1 or status[2] != 1:
+                raise RuntimeError("lost P02 feedback, enable or CAN MOVE J")
+            if actual.ns > last:
+                if (
+                    status[4] != 0
+                    or actual.dq is None
+                    or not np.isfinite(actual.dq).all()
+                    or not np.isfinite(actual.q).all()
+                    or not math.isfinite(actual.width)
+                    or np.max(np.abs(actual.dq)) > 0.03
+                    or (angles is not None and np.max(np.abs(actual.q - angles)) > math.radians(1))
+                    or (width is not None and abs(actual.width - width) > 0.001)
+                ):
+                    first = None
+                elif (
+                    first is None
+                    or actual.ns - last > 50_000_000
+                    or np.max(np.abs(actual.q - first.q)) > math.radians(0.1)
+                    or abs(actual.width - first.width) > 0.0005
+                ):
+                    first = actual
+                elif actual.ns - first.ns >= 200_000_000:
+                    return
+                last = actual.ns
+            time.sleep(0.005)
+        raise TimeoutError("P02 stop or target arrival was not confirmed")
+
+    def _home_target(self) -> tuple[np.ndarray, float]:
+        cfg = self.config
+        if cfg.home_joint_deg is None or cfg.home_gripper_width_mm is None or cfg.gripper_effort is None:
+            raise ValueError("missing home pose, opening or effort")
+        goal = [*np.deg2rad(cfg.home_joint_deg), cfg.home_gripper_width_mm / 1000]
+        limited = self.sdk_limits.apply(goal)
+        if not np.allclose(goal, limited, rtol=0, atol=[*[math.radians(0.00051)] * 6, 0.00000051]):
+            raise ValueError("home target would be clipped by the SDK")
+        return np.asarray(limited[:6]), limited[6]
+
+    def home(self, cancelled: Callable[[], bool]) -> None:
+        """An explicit R command, outside the policy queue. Verify the arm before moving the gripper."""
+        angles, width = self._home_target()
+        if self._motion_pending or self._active:
+            raise RuntimeError("cannot home with a pending motion")
+        joints = tuple(round(math.degrees(v) * 1000) for v in angles)
+        joint_frames = _encode(_JOINT_IDS, lambda sdk: sdk.JointCtrl(*joints))
+        grip_frames = _encode(
+            (0x159,),
+            lambda sdk: sdk.GripperCtrl_V3(
+                round(width * 1e6), self.config.gripper_effort, gripper_code=1, set_zero=0
+            ),
+        )
+        self._homing = True
+        try:
+            with self.control(cancelled):
+                for group, opening in ((joint_frames, None), (grip_frames, width)):
+                    if self.bus.snapshot()[-1].reason:
+                        raise RuntimeError("invalid P02 home feedback")
+                    self._send_targets(
+                        group, {"submitted_ids": [], "deadline_ns": time.monotonic_ns() + 100_000_000}
+                    )
+                    self._wait_still(timeout=15.0, angles=angles, width=opening)
+                with self._tx_lock:
+                    self._check()
+                    self._motion_pending = False
+        finally:
+            self._homing = False
 
     def disconnect(self) -> None:
         self._active = False
