@@ -13,6 +13,7 @@ from safetensors.torch import load_file
 
 from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, DISTANCE, STATE_NAMES
 from lerobot.datasets.piper import load_task
+from lerobot.datasets.piper.sampling import ActionSampling, sampling_for_run
 from lerobot.datasets.piper.synchronizer import PERIOD
 from lerobot.inference import PiperRTCInferenceEngine, RTCInferenceConfig, SyncInferenceConfig
 from lerobot.policies import FlowDP3Config
@@ -131,12 +132,23 @@ def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
     run = json.loads((folder.parent / "run.json").read_text())
     if run["policy"].get("n_obs_steps") != 1:
         raise ValueError("PiPER requires a single-frame checkpoint trained with n_obs_steps=1")
+    sampling = sampling_for_run(run, policy.horizon, task.directory)
+    if sampling.target_action_fps != cfg.fps:
+        raise ValueError(
+            f"checkpoint action rate {sampling.target_action_fps} Hz differs from rollout {cfg.fps} Hz"
+        )
+    sampling_file = folder / "sampling.json"
+    if ("sampling" in run or sampling_file.exists()) and (
+        not sampling_file.is_file()
+        or ActionSampling.from_metadata(json.loads(sampling_file.read_text()), policy.horizon) != sampling
+    ):
+        raise ValueError("missing or inconsistent best_ema/sampling.json and run.json")
     ws = Workspace(json.loads(cfg.robot.workspace.read_text()))
     ws.require_real()
     if ws.profile["calibration_id"] != run["calibration_id"] or ws.geometry.num_points != policy.num_points:
         raise ValueError("training workspace or point count mismatch")
-    if recording["fps"] != cfg.fps or (task.task_id, task.name) != (run["task_id"], run["task"]):
-        raise ValueError("task or recording rate mismatch")
+    if (task.task_id, task.name) != (run["task_id"], run["task"]):
+        raise ValueError("task mismatch")
     if any(getattr(policy, k) != (tuple(v) if isinstance(v, list) else v) for k, v in run["policy"].items()):
         raise ValueError("checkpoint policy differs from run.json")
     _validate_statistics(folder)

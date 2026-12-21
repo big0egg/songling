@@ -5,7 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+from lerobot.datasets.piper.sampling import ActionSampling
 from lerobot.inference import SyncInferenceConfig
+from lerobot.policies import FlowDP3Config
 from lerobot.robots import make_robot_from_config
 from lerobot.robots.piper.observer import PiperObserver, PiperObserverConfig
 from lerobot.rollout.configs import BaseStrategyConfig, PiperShadowStrategyConfig
@@ -51,6 +53,55 @@ def test_reject_unsafe_or_incompatible_pair_before_access(flag, value):
     setattr(cfg, flag, value)
     with pytest.raises(ValueError, match="together|shadow requires"):
         validate_shadow(cfg)
+
+
+def test_checkpoint_clock_checked_before_access(tmp_path, monkeypatch):
+    cfg = config()
+    cfg.policy = FlowDP3Config(ablation="D", num_points=2048)
+    folder = tmp_path / "best_ema"
+    folder.mkdir()
+    cfg.policy.pretrained_path = folder
+    run = {
+        "policy": {"n_obs_steps": 1},
+        "task": "pick_place",
+        "task_id": 0,
+        "calibration_id": "offline",
+    }
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(run))
+    with pytest.raises(ValueError, match="legacy checkpoint"):
+        validate_shadow(cfg)
+    slow = ActionSampling.resolve(10, 16, target_action_fps=5).metadata()
+    path.write_text(json.dumps(run | {"sampling": slow}))
+    with pytest.raises(ValueError, match="5 Hz differs from rollout 10 Hz"):
+        validate_shadow(cfg)
+
+    correct = ActionSampling.resolve(30, 16, target_action_fps=10).metadata()
+    path.write_text(json.dumps(run | {"sampling": correct}))
+    with pytest.raises(ValueError, match="sampling.json"):
+        validate_shadow(cfg)
+    sidecar = folder / "sampling.json"
+    sidecar.write_text(json.dumps(slow))
+    with pytest.raises(ValueError, match="sampling.json"):
+        validate_shadow(cfg)
+
+    # Current recording settings are independent of a model trained for 10 Hz.
+    sidecar.write_text(json.dumps(correct))
+    cfg.device = "cuda"
+    cfg.robot.workspace = tmp_path / "workspace.json"
+    cfg.robot.workspace.write_text("{}")
+    from lerobot.rollout.strategies import piper_shadow
+
+    task, recording = piper_shadow.load_task(0)
+    monkeypatch.setattr(
+        piper_shadow, "load_task", lambda _: (task, recording | {"fps": 30})
+    )
+    ws = Mock(profile={"calibration_id": "offline"})
+    ws.geometry.num_points = 2048
+    monkeypatch.setattr(piper_shadow, "Workspace", lambda _: ws)
+    monkeypatch.setattr(piper_shadow, "_validate_statistics", lambda _: None)
+    monkeypatch.setattr(piper_shadow.torch.cuda, "is_available", lambda: True)
+    assert validate_shadow(cfg) == (ws, recording["max_sync_ms"])
 
 
 def test_registry_and_no_motion():

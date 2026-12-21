@@ -11,6 +11,7 @@ from lerobot.common.piper import ACTION_NAMES, CLOUD, DISTANCE, STATE, STATE_NAM
 from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.policies.flowdp3 import FlowDP3Config
 
+from .sampling import ActionSampling
 from .tasks import DATASETS_ROOT, DEFAULT_TASKS, REAL_REPO_ID, load_task
 
 
@@ -23,6 +24,8 @@ class PiperTrainingView(Dataset):
         *,
         datasets_root: Path = DATASETS_ROOT,
         tasks_file: Path = DEFAULT_TASKS,
+        target_action_fps: int | None = None,
+        sampling_stride: int | str = "auto",
     ) -> "PiperTrainingView":
         """Open one exported project task without adding its ID to the model inputs."""
         task, _ = load_task(task_id, tasks_file)
@@ -34,13 +37,32 @@ class PiperTrainingView(Dataset):
             task.description,
         ):
             raise ValueError(f"dataset task differs from task configuration in {root}")
-        return cls(root, config, repo_id=REAL_REPO_ID)
+        view = cls(
+            root,
+            config,
+            repo_id=REAL_REPO_ID,
+            target_action_fps=target_action_fps,
+            sampling_stride=sampling_stride,
+        )
+        view.sampling.check_recordings(manifest)
+        return view
 
-    def __init__(self, root: Path, config: FlowDP3Config, repo_id: str = "songling/piper_mock"):
+    def __init__(
+        self,
+        root: Path,
+        config: FlowDP3Config,
+        repo_id: str = "songling/piper_mock",
+        *,
+        target_action_fps: int | None = None,
+        sampling_stride: int | str = "auto",
+    ):
         config.validate_features()
         if not (root / "meta/info.json").is_file():
             raise FileNotFoundError(f"expected a local LeRobot dataset in {root}")
         meta = LeRobotDatasetMetadata(repo_id, root=root)
+        self.sampling = ActionSampling.resolve(
+            meta.fps, config.horizon, target_action_fps=target_action_fps, sampling_stride=sampling_stride
+        )
         self.action_key = config.action_key
         self.cloud_key = config.cloud_key
         for name, feature in {
@@ -57,7 +79,7 @@ class PiperTrainingView(Dataset):
             if meta.features[key]["names"] != list(names):
                 raise ValueError(f"unexpected column order for {key} in {root}")
         obs_times = [idx / meta.fps for idx in config.observation_delta_indices]
-        action_times = [idx / meta.fps for idx in config.action_delta_indices]
+        action_times = [idx / meta.fps for idx in self.sampling.offsets]
         self.dataset = LeRobotDataset(
             repo_id,
             root=root,
@@ -99,11 +121,20 @@ class PiperTrainingView(Dataset):
         if not val_recordings or not val_recordings < set(names):
             raise ValueError(f"select a nonempty validation subset of {names}")
         # Project only numeric columns before any image decoding or temporal slicing.
-        keys = [*self.names.values(), "episode_index", "aux.recording_index", "aux.original_frame_index"]
+        keys = [
+            *self.names.values(),
+            "episode_index",
+            "aux.recording_index",
+            "aux.original_frame_index",
+            "aux.planned_ns",
+        ]
         raw = self.dataset.hf_dataset.select_columns(keys).with_format("torch")[:]
         data = {dest: raw[src].float() for dest, src in self.names.items()}
         self._check_geometry(data)
         starts = ([], [])
+        longest = [0, 0]
+        skipped = [0, 0]
+        required = self.sampling.required_frames
         offset = 0
         for episode, part in enumerate(manifest["segments"]):
             recording = part["recording_index"]
@@ -118,11 +149,29 @@ class PiperTrainingView(Dataset):
                 )
             ):
                 raise ValueError("segment metadata differs from exported frame order")
-            starts[int(names[recording] in val_recordings)].extend(range(offset, offset + n - 15))
+            # Check every raw slot, including rows skipped by the stride. A rounded
+            # nanosecond grid (e.g. 30 Hz) can alternate between two adjacent periods.
+            intervals = raw["aux.planned_ns"][rows].flatten().diff()
+            fps = self.sampling.dataset_fps
+            if ((intervals * fps - 1_000_000_000).abs() > fps).any():
+                raise ValueError(f"segment {episode} planned timestamps disagree with dataset_fps={fps}")
+            split = int(names[recording] in val_recordings)
+            longest[split] = max(longest[split], n)
+            skipped[split] += int(n < required)
+            starts[split].extend(range(offset, offset + n - required + 1))
             offset += n
-        if offset != len(self) or not all(starts):
-            raise ValueError("expected complete 16-frame windows in both splits")
-        return PiperWindows(data, starts[0]), PiperWindows(data, starts[1])
+        if offset != len(self):
+            raise ValueError("segment lengths differ from exported dataset length")
+        if not all(starts):
+            raise ValueError(
+                f"need at least {required} consecutive frames per split for horizon={self.sampling.horizon}, "
+                f"sampling_stride={self.sampling.sampling_stride}. Longest segments: "
+                f"train={longest[0]}, validation={longest[1]}"
+            )
+        return (
+            PiperWindows(data, starts[0], self.sampling.offsets, skipped[0]),
+            PiperWindows(data, starts[1], self.sampling.offsets, skipped[1]),
+        )
 
     def _check_geometry(self, data: dict[str, Tensor]) -> None:
         """Audit cached vectors before state normalization, without retaining a second cloud."""
@@ -149,16 +198,24 @@ class PiperTrainingView(Dataset):
 
 
 class PiperWindows(Dataset):
-    """No padding. One observation at t supervises actions t through t+15."""
+    """Every valid single-frame anchor supervises a complete, unpadded action sequence."""
 
-    def __init__(self, data: dict[str, Tensor], starts: list[int]):
+    def __init__(
+        self,
+        data: dict[str, Tensor],
+        starts: list[int],
+        action_offsets: range = range(16),
+        skipped_segments: int = 0,
+    ):
         self.data = data
         self.starts = starts
+        self.action_offsets = action_offsets
+        self.skipped_segments = skipped_segments
 
     def fit_stats(self) -> dict[str, dict[str, Tensor]]:
         stats = {}
-        for key, width in ((STATE, 1), ("action", 16)):
-            rows = (torch.tensor(self.starts)[:, None] + torch.arange(width)).unique()
+        for key, offsets in ((STATE, range(1)), ("action", self.action_offsets)):
+            rows = (torch.tensor(self.starts)[:, None] + torch.tensor(offsets)).unique()
             values = self.data[key][rows]
             stats[key] = {"mean": values.mean(0), "std": values.std(0, correction=0).clamp_min(1e-6)}
         return stats
@@ -168,6 +225,9 @@ class PiperWindows(Dataset):
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
         start = self.starts[index]
+        offsets = self.action_offsets
+        actions = slice(start, start + offsets[-1] + 1, offsets.step)
         return {
-            key: values[start : start + (16 if key == "action" else 1)] for key, values in self.data.items()
-        } | {"action_is_pad": torch.zeros(16, dtype=torch.bool)}
+            key: values[actions] if key == "action" else values[start : start + 1]
+            for key, values in self.data.items()
+        } | {"action_is_pad": torch.zeros(len(offsets), dtype=torch.bool)}

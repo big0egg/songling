@@ -1,5 +1,9 @@
 # Reference FlowDP3 FiLM U-Net widths.
 down_dims: [512, 1024, 2048]
+# One target per rollout slot. Dataset FPS comes from the exported dataset.
+sampling:
+  target_action_fps: 10
+  sampling_stride: auto
 radius1: 0.04
 radius2: 0.14
 num_points: 2048

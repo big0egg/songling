@@ -7,7 +7,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from lerobot.datasets.piper import PiperTrainingView
+from lerobot.datasets.piper import PiperTrainingView, load_task
+from lerobot.datasets.piper.sampling import sampling_for_run
 from lerobot.policies import FlowDP3Config, get_policy_class, make_pre_post_processors
 from lerobot.processor.piper_geometry.calibration import Workspace
 from torch.utils.data import DataLoader, Subset
@@ -22,6 +23,22 @@ def validate_pointcloud(run: dict, cfg: FlowDP3Config) -> None:
         raise ValueError(
             "checkpoint point cloud representation or encoder version differs"
         )
+
+
+def validate_stats(saved: dict, expected: dict) -> None:
+    """Verify the checkpoint's normalizer against the selected training rows only."""
+    for key, fields in expected.items():
+        for name, value in fields.items():
+            actual = saved.get(key, {}).get(name)
+            if (
+                not isinstance(actual, torch.Tensor)
+                or actual.shape != value.shape
+                or actual.dtype != value.dtype
+                or not torch.allclose(actual, value, rtol=1e-5, atol=1e-7)
+            ):
+                raise ValueError(
+                    f"checkpoint normalization statistics differ for {key}.{name}"
+                )
 
 
 def tcp(
@@ -57,7 +74,7 @@ def physical_metrics(pred, truth, workspace):
     return metrics, pos, target_pos
 
 
-def plot_actions(path, pred, truth, pos, target_pos):
+def plot_actions(path, pred, truth, pos, target_pos, action_fps):
     from matplotlib.figure import Figure
 
     joint = pred.shape[-1] == 7
@@ -81,8 +98,11 @@ def plot_actions(path, pred, truth, pos, target_pos):
     ax.set_title("TCP path (m)")
     ax = fig.add_subplot(rows, 3, 3 * rows)
     ax.plot(
-        range(1, 9), (pos - target_pos).norm(dim=-1).mean(0) * 1000, color="#007c89"
+        np.arange(pos.shape[1]) * 1000 / action_fps,
+        (pos - target_pos).norm(dim=-1).mean(0) * 1000,
+        color="#007c89",
     )
+    ax.set_xlabel("Time from observation (ms)")
     ax.set_title("TCP error by horizon (mm)")
     fig.suptitle("Held-out windows in recording order  /  first predicted action")
     fig.savefig(path, dpi=115)
@@ -114,7 +134,9 @@ def evaluate(policy, pre, post, validation, workspace, run, plot):
             targets.append(batch["action"][:, :steps].cpu())
     pred, truth = torch.cat(predictions), torch.cat(targets)
     metrics, pos, target_pos = physical_metrics(pred, truth, workspace)
-    plot_actions(plot, pred, truth, pos, target_pos)
+    plot_actions(
+        plot, pred, truth, pos, target_pos, run["sampling"]["target_action_fps"]
+    )
     return metrics | {
         "val/loss": loss_sum / count,
         "val/action_mse": mse_sum / count,
@@ -131,13 +153,21 @@ def main():
     run = saved["run"]
     cfg = FlowDP3Config(**run["policy"], device=args.device)
     validate_pointcloud(run, cfg)
+    task, _ = load_task(run["task_id"])
+    sampling = sampling_for_run(run, cfg.horizon, task.directory)
+    run = run | {"sampling": sampling.metadata()}
     view = PiperTrainingView.from_task_id(
-        run["task_id"], cfg, datasets_root=Path(run["datasets_root"])
+        run["task_id"],
+        cfg,
+        datasets_root=Path(run["datasets_root"]),
+        target_action_fps=sampling.target_action_fps,
+        sampling_stride=sampling.sampling_stride,
     )
-    _, validation = view.split_windows(set(run["validation"]))
     data = (view.dataset.root / "meta/piper.json").read_bytes()
     if hashlib.sha256(data).hexdigest() != run["manifest_sha256"]:
         raise ValueError("dataset manifest differs from training")
+    training, validation = view.split_windows(set(run["validation"]))
+    validate_stats(saved["stats"], training.fit_stats())
     manifest = json.loads(data)
     workspace = Workspace(manifest["calibration"])
     if workspace.profile["calibration_id"] != run["calibration_id"]:

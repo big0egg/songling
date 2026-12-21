@@ -13,6 +13,7 @@ import torch
 import yaml
 from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, DISTANCE, STATE
 from lerobot.configs import RTCAttentionSchedule
+from lerobot.datasets.piper.sampling import ActionSampling
 from lerobot.inference import (
     ExecutionMode,
     InferenceEngineConfig,
@@ -344,6 +345,8 @@ def test_rollout_yaml_to_shadow_log_without_hardware(tmp_path, monkeypatch, mode
     pre, post = make_pre_post_processors(cfg, dataset_stats=stats)
     pre.save_pretrained(folder)
     post.save_pretrained(folder)
+    sampling = ActionSampling.resolve(10, cfg.horizon).metadata()
+    (folder / "sampling.json").write_text(json.dumps(sampling))
     (tmp_path / "run.json").write_text(
         json.dumps(
             {
@@ -351,6 +354,7 @@ def test_rollout_yaml_to_shadow_log_without_hardware(tmp_path, monkeypatch, mode
                 "task_id": 0,
                 "task": "pick_place",
                 "policy": params,
+                "sampling": sampling,
             }
         )
     )

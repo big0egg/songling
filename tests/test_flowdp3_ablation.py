@@ -17,9 +17,12 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 @pytest.fixture(scope="module")
 def exported(tmp_path_factory):
+    return make_export(tmp_path_factory.mktemp("ablation"), 20)
+
+
+def make_export(root, frames):
     from test_piper_recording import fixture_workspace, record
 
-    root = tmp_path_factory.mktemp("ablation")
     task, _ = load_task(0)
     profile = fixture_workspace(512).profile
     profile.pop("calibration_id")
@@ -34,7 +37,7 @@ def exported(tmp_path_factory):
     workspace = Workspace(profile | {"calibration_id": digest(profile)})
     raw = [root / f"episode_{i:06d}" for i in (1, 2)]
     for path in raw:
-        record(path, n=20, workspace=workspace, task=task)
+        record(path, n=frames, workspace=workspace, task=task)
     export(raw, root / task.directory)
     return root
 
@@ -133,9 +136,13 @@ def test_sweep_resume_and_summary(
     with pytest.raises(ValueError, match="settings differ"):
         run(root, "--resume", "--groups", "C", "--batch-size", "2")
     meta = folder / "C/seed_42/run.json"
-    meta.write_text(
-        json.dumps(json.loads(meta.read_text()) | {"manifest_sha256": "different"})
-    )
+    legacy_run = json.loads(meta.read_text())
+    legacy_run.pop("sampling")
+    meta.write_text(json.dumps(legacy_run))
+    mixed = summarize_ablation.summarize(folder, ["A", "C"], 42)
+    assert [row["sampling_stride"] for row in mixed] == [1, 1]
+    assert "sampling" not in json.loads(meta.read_text())
+    meta.write_text(json.dumps(actual["run"] | {"manifest_sha256": "different"}))
     with pytest.raises(ValueError, match="settings differ"):
         summarize_ablation.summarize(folder, ["A", "C"], 42)
 
@@ -149,6 +156,129 @@ def test_sweep_resume_and_summary(
         torch.save(saved, checkpoint)
         with pytest.raises(ValueError, match="n_obs_steps=1"):
             run(legacy, "--resume", "--groups", "D")
+
+
+def test_strided_training_resume_eval_and_comparison(
+    tmp_path, monkeypatch, single_thread
+):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import eval_flowdp3
+    import summarize_ablation
+    import train_ablation
+
+    dataset = make_export(tmp_path / "data", 35)
+    config = tmp_path / "tiny.yaml"
+    config.write_text(
+        "num_points: 512\ndown_dims: [8, 16, 32]\nnum_inference_steps: 1\n"
+        "sampling:\n  target_action_fps: 10\n  sampling_stride: auto\n"
+    )
+    root = tmp_path / "runs"
+    folder = root / "pick_place/J7"
+    experiment = folder / "A/seed_42"
+
+    def run(group, *extra):
+        args = [
+            "train_ablation",
+            "--groups",
+            group,
+            "--config",
+            str(config),
+            "--datasets-root",
+            str(dataset),
+            "--output",
+            str(root),
+            "--wandb-mode",
+            "disabled",
+            "--steps",
+            "2",
+            "--batch-size",
+            "1",
+            "--device",
+            "cpu",
+            *extra,
+        ]
+        monkeypatch.setattr(sys, "argv", args)
+        train_ablation.train_groups(train_ablation.arguments(sweep=True))
+
+    run("A", "--target-action-fps", "5", "--stop-after", "1")
+    with pytest.raises(ValueError, match="sampling settings differ"):
+        run("A", "--resume")
+    run("A", "--target-action-fps", "5", "--sampling-stride", "2", "--resume")
+    ckpt = experiment / "latest.pt"
+    saved = torch.load(ckpt, weights_only=True)
+    meta = json.loads((experiment / "run.json").read_text())
+    assert meta == saved["run"] and "sampling" not in meta["policy"]
+    assert meta["train_count"] == meta["val_count"] == 2
+    assert meta["sampling"]["action_offsets"] == list(range(0, 32, 2))
+    assert (
+        json.loads((experiment / "best_ema/sampling.json").read_text())
+        == meta["sampling"]
+    )
+    monkeypatch.setattr(sys, "argv", ["eval_flowdp3", str(ckpt)])
+    eval_flowdp3.main()
+    assert ckpt.with_suffix(".png").is_file()
+    saved["stats"]["action"]["mean"][0] += 1
+    torch.save(saved, ckpt)
+    with pytest.raises(ValueError, match="normalization statistics"):
+        eval_flowdp3.main()
+    run("B")
+    summary = summarize_ablation.summarize(folder, ["A"], 42)[0]
+    assert (
+        summary["dataset_fps"],
+        summary["target_action_fps"],
+        summary["sampling_stride"],
+    ) == (10, 5, 2)
+    with pytest.raises(ValueError, match="settings differ"):
+        summarize_ablation.summarize(folder, ["A", "B"], 42)
+
+
+def test_verified_legacy_resume_preserves_best_ema(
+    exported, tmp_path, monkeypatch, single_thread
+):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import eval_flowdp3
+    import train_flowdp3
+
+    config = tmp_path / "tiny.yaml"
+    config.write_text(
+        "num_points: 512\ndown_dims: [8, 16, 32]\nnum_inference_steps: 1\n"
+    )
+    root = tmp_path / "run"
+    args = [
+        "train_flowdp3",
+        "--config",
+        str(config),
+        "--datasets-root",
+        str(exported),
+        "--output",
+        str(root),
+        "--device",
+        "cpu",
+        "--batch-size",
+        "1",
+        "--wandb-mode",
+        "disabled",
+        "--val-every",
+        "1",
+        "--steps",
+        "2",
+    ]
+    monkeypatch.setattr(sys, "argv", [*args, "--stop-after", "1"])
+    train_flowdp3.train(train_flowdp3.arguments())
+    checkpoint = root / "latest.pt"
+    saved = torch.load(checkpoint, weights_only=True)
+    sampling = saved["run"].pop("sampling")
+    saved["best"] = 0.0  # The existing best export must not depend on a new best score.
+    torch.save(saved, checkpoint)
+    (root / "run.json").write_text(json.dumps(saved["run"]))
+    sidecar = root / "best_ema/sampling.json"
+    sidecar.unlink()
+    monkeypatch.setattr(sys, "argv", ["eval_flowdp3", str(checkpoint)])
+    eval_flowdp3.main()
+    monkeypatch.setattr(sys, "argv", [*args, "--resume"])
+    train_flowdp3.train(train_flowdp3.arguments())
+    assert json.loads(sidecar.read_text()) == sampling
+    assert json.loads((root / "run.json").read_text())["sampling"] == sampling
 
 
 def test_checkpoint_contract(monkeypatch):

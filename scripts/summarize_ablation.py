@@ -18,10 +18,27 @@ VARIABLE_FIELDS = {
 def summarize(root: Path, groups: list[str], seed: int) -> list[dict]:
     rows = []
     reference = None
-    for group in groups:
-        folder = root / group / f"seed_{seed}"
-        run = json.loads((folder / "run.json").read_text())
+    folders = [root / group / f"seed_{seed}" for group in groups]
+    runs = [json.loads((folder / "run.json").read_text()) for folder in folders]
+    # An interrupted pre-stride sweep can have completed groups that --resume
+    # correctly left untouched. Verify those only when comparing to new groups.
+    if any("sampling" in run for run in runs) and any(
+        "sampling" not in run for run in runs
+    ):
+        from lerobot.datasets.piper import load_task
+        from lerobot.datasets.piper.sampling import sampling_for_run
+        from lerobot.policies import FlowDP3Config
+
+        for run in runs:
+            if "sampling" not in run:
+                task, _ = load_task(run["task_id"])
+                cfg = FlowDP3Config(**run["policy"])
+                run["sampling"] = sampling_for_run(
+                    run, cfg.horizon, task.directory
+                ).metadata()
+    for group, folder, run in zip(groups, folders, runs, strict=True):
         policy = run["policy"]
+        sampling = run.get("sampling", {})
         if policy["ablation"] != group or run["seed"] != seed:
             raise ValueError(f"incorrect group or seed in {folder}")
         # Only the encoder and representation may vary within one comparison.
@@ -46,6 +63,9 @@ def summarize(root: Path, groups: list[str], seed: int) -> list[dict]:
             {
                 "task": run["task"],
                 "action": policy["action_key"],
+                "dataset_fps": sampling.get("dataset_fps", ""),
+                "target_action_fps": sampling.get("target_action_fps", ""),
+                "sampling_stride": sampling.get("sampling_stride", ""),
                 "group": group,
                 "seed": seed,
                 "representation": run["pointcloud"]["representation"],

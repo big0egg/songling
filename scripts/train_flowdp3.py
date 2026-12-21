@@ -9,9 +9,10 @@ from pathlib import Path
 
 import torch
 import yaml
-from eval_flowdp3 import evaluate, validate_pointcloud
+from eval_flowdp3 import evaluate, validate_pointcloud, validate_stats
 from lerobot.common.piper import ACTION_EE, ACTION_JOINT
 from lerobot.datasets.piper import DATASETS_ROOT, PiperTrainingView, load_task
+from lerobot.datasets.piper.sampling import sampling_for_run
 from lerobot.optim import EMA
 from lerobot.optim.ema import WarmupEMAConfig
 from lerobot.policies import FlowDP3Config, get_policy_class, make_pre_post_processors
@@ -20,11 +21,29 @@ from torch.utils.data import default_collate
 from wandb_logger import RunLogger
 
 
+def parse_stride(value: str) -> int | str:
+    if value == "auto":
+        return value
+    if not value.isdecimal() or int(value) < 1:
+        raise argparse.ArgumentTypeError("expected auto or a positive integer")
+    return int(value)
+
+
 def arguments(*, sweep=False):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", type=Path, default=Path("configs/train/pick_place.yaml"))
     p.add_argument("--task-id", type=int, default=0)
     p.add_argument("--datasets-root", type=Path, default=DATASETS_ROOT)
+    p.add_argument(
+        "--target-action-fps",
+        type=int,
+        help="Action rate in Hz (overrides sampling.target_action_fps)",
+    )
+    p.add_argument(
+        "--sampling-stride",
+        type=parse_stride,
+        help="auto or a positive frame step matching the target rate",
+    )
     p.add_argument("--val-recordings", nargs="+", default=["episode_000002"])
     if sweep:
         p.add_argument(
@@ -85,6 +104,23 @@ def arguments(*, sweep=False):
     return a
 
 
+def sampling_options(params: dict, args: argparse.Namespace) -> dict:
+    """Keep data sampling out of the policy config, including during ablations."""
+    options = params.pop("sampling", {})
+    if not isinstance(options, dict) or options.keys() - {
+        "target_action_fps",
+        "sampling_stride",
+    }:
+        raise ValueError("sampling accepts only target_action_fps and sampling_stride")
+    if args.target_action_fps is not None:
+        options["target_action_fps"] = args.target_action_fps
+    if args.sampling_stride is not None:
+        options["sampling_stride"] = args.sampling_stride
+    if "target_action_fps" in options and options["target_action_fps"] is None:
+        raise ValueError("target_action_fps must be a positive integer")
+    return options
+
+
 def save_checkpoint(path, run, stats, policy, optimizer, ema, step, rng, logger, best):
     temp = path.with_suffix(".tmp")
     torch.save(
@@ -114,6 +150,7 @@ def train(a, *, skip_completed=False):
     torch.manual_seed(a.seed)
     task, _ = load_task(a.task_id)
     params = yaml.safe_load(a.config.read_text())
+    sampling = sampling_options(params, a)
     if a.full_size:
         params["down_dims"] = [512, 1024, 2048]
     for key in ("action_key", "ablation"):
@@ -124,8 +161,17 @@ def train(a, *, skip_completed=False):
         params[key] = getattr(a, key)
     cfg = FlowDP3Config(device=a.device, **params)
     params["n_obs_steps"] = cfg.n_obs_steps
-    view = PiperTrainingView.from_task_id(a.task_id, cfg, datasets_root=a.datasets_root)
+    view = PiperTrainingView.from_task_id(
+        a.task_id, cfg, datasets_root=a.datasets_root, **sampling
+    )
     training, validation = view.split_windows(set(a.val_recordings))
+    print(
+        f"Sampling {view.sampling.dataset_fps} -> {view.sampling.target_action_fps} Hz, "
+        f"stride={view.sampling.sampling_stride}, offsets={list(view.sampling.offsets)}. "
+        f"Train/validation windows={len(training)}/{len(validation)}, "
+        f"short segments skipped={training.skipped_segments}/{validation.skipped_segments}",
+        flush=True,
+    )
     stats = training.fit_stats()
     pre, post = make_pre_post_processors(cfg, dataset_stats=stats)
     manifest = (view.dataset.root / "meta/piper.json").read_bytes()
@@ -151,6 +197,7 @@ def train(a, *, skip_completed=False):
         "task_id": a.task_id,
         "task": task.name,
         "policy": params,
+        "sampling": view.sampling.metadata(),
         "pointcloud": cfg.pointcloud_contract,
         "encoder_seed": encoder_seed,
         "encoder_parameters": sum(p.numel() for p in policy.cloud_encoder.parameters()),
@@ -178,12 +225,24 @@ def train(a, *, skip_completed=False):
         / f"{task.name}-{a.ablation}-{label}-seed{a.seed}-{time.strftime('%Y%m%d-%H%M%S')}"
     )
     checkpoint = root / "latest.pt"
+    best_sampling = root / "best_ema" / "sampling.json"
+    run_path = root / "run.json"
     start, stop, best, run_id = 0, a.stop_after or a.steps, float("inf"), None
     if a.resume:
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
         validate_pointcloud(saved["run"], cfg)
-        if saved["run"] != run:
-            raise ValueError("checkpoint dataset, model or training settings differ")
+        disk_run = json.loads(run_path.read_text())
+        for previous in (saved["run"], disk_run):
+            previous_sampling = sampling_for_run(previous, cfg.horizon, task.directory)
+            if previous_sampling != view.sampling:
+                raise ValueError(
+                    "checkpoint sampling settings differ from the requested action rate"
+                )
+            if (previous | {"sampling": previous_sampling.metadata()}) != run:
+                raise ValueError(
+                    "checkpoint dataset, model or training settings differ"
+                )
+        validate_stats(saved["stats"], stats)
         if skip_completed and saved["step"] == stop == saved["ema"]["num_updates"]:
             print(f"Already completed {root} at step {stop}", flush=True)
             return
@@ -197,10 +256,15 @@ def train(a, *, skip_completed=False):
         torch.set_rng_state(saved["cpu_rng"])
         if a.device == "cuda":
             torch.cuda.set_rng_state(saved["gpu_rng"])
+        if "sampling" not in disk_run:
+            # A verified consecutive-frame checkpoint may keep its old best EMA.
+            if best_sampling.parent.is_dir():
+                best_sampling.write_text(json.dumps(run["sampling"], indent=2))
+            run_path.write_text(json.dumps(run, indent=2))
         del saved
     else:
         root.mkdir(parents=True, exist_ok=False)
-        (root / "run.json").write_text(json.dumps(run, indent=2))
+        run_path.write_text(json.dumps(run, indent=2))
     print(root, run, flush=True)
     logger = RunLogger(root, a.wandb_mode, run, run_id)
     success = False
@@ -272,6 +336,7 @@ def train(a, *, skip_completed=False):
                         policy.save_pretrained(dest)
                         pre.save_pretrained(dest)
                         post.save_pretrained(dest)
+                        best_sampling.write_text(json.dumps(run["sampling"], indent=2))
                         (dest / "evaluation.json").write_text(
                             json.dumps({"step": step, **metrics}, indent=2)
                         )

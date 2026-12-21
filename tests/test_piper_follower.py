@@ -14,6 +14,7 @@ import pytest
 import torch
 from lerobot.common.piper import STATE
 from lerobot.configs import parser
+from lerobot.datasets.piper.sampling import ActionSampling
 from lerobot.inference import PiperRTCInferenceEngine, RTCInferenceConfig
 from lerobot.policies import FlowDP3Config, get_policy_class, make_pre_post_processors
 from lerobot.processor.piper_geometry.observation import Observation
@@ -315,6 +316,10 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
     pre, post = make_pre_post_processors(config, dataset_stats=stats)
     pre.save_pretrained(folder)
     post.save_pretrained(folder)
+    sampling = ActionSampling.resolve(
+        30, config.horizon, target_action_fps=10
+    ).metadata()
+    (folder / "sampling.json").write_text(json.dumps(sampling))
     (tmp_path / "run.json").write_text(
         json.dumps(
             {
@@ -322,6 +327,7 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
                 "task_id": 0,
                 "task": "pick_place",
                 "policy": params,
+                "sampling": sampling,
             }
         )
     )

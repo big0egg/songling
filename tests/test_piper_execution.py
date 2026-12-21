@@ -333,10 +333,9 @@ class PreviewRun(PiperShadowStrategy):
 def make_context(robot, rows, ws, observe):
     # No disk checkpoint, no change to the production model loader.
     torch.manual_seed(42)
-    model_cfg = FlowDP3Config(
-        device="cuda",
-        **yaml.safe_load(Path("configs/train/pick_place.yaml").read_text()),
-    )
+    params = yaml.safe_load(Path("configs/train/pick_place.yaml").read_text())
+    params.pop("sampling", None)
+    model_cfg = FlowDP3Config(device="cuda", **params)
     policy = get_policy_class("flowdp3")(model_cfg).eval().cuda()
     good = [r for r in rows if r["trainable"]]
     stats = {}
