@@ -17,6 +17,7 @@ W, H = 480, 360
 KEY_COMMANDS = {"space": "/start", "r": "/reset", "q": "/stop", "escape": "/stop", "h": "/help"}
 LIVE_KEYS = KEY_COMMANDS | {"space": "/space", "p": "/toggle", "s": "/success", "f": "/failure"}
 LIVE_STATES = {
+    "startup": ("启动回位", "HOMING", BLUE),
     "ready": ("等待开始", "READY", "#a7b8c9"),
     "running": ("推理执行", "RUNNING", GREEN),
     "pausing": ("正在暂停", "STOPPING", "#ff9846"),
@@ -26,7 +27,10 @@ LIVE_STATES = {
     "homing": ("正在回位", "HOMING", BLUE),
     "stopping_home": ("中断回位", "STOPPING", "#ff9846"),
     "home_paused": ("回位暂停", "R: HOME", YELLOW),
+    "home_settling": ("等待停稳", "SETTLING", YELLOW),
+    "home_required": ("需要回位", "R: HOME", YELLOW),
     "saving": ("保存结果", "SAVING", BLUE),
+    "locked": ("动作锁定", "LOCKED", RED),
     "fault": ("故障锁定", "FAULT", RED),
     "exit": ("退出中", "EXIT", YELLOW),
 }
@@ -70,7 +74,7 @@ def _cloud(xyz, colors, center, current, past, future, yaw, status, vectors):
     return panel
 
 
-def render(sample, tcp, history, center, yaw, hz, scale, gpu, execution=False):
+def render(sample, tcp, history, center, yaw, hz, scale, gpu, execution=False, *, locked=False):
     rgb = sample.capture.snapshot.rgb
     depth = sample.capture.snapshot.depth
     z = depth.astype(np.float32) * scale
@@ -93,6 +97,10 @@ def render(sample, tcp, history, center, yaw, hz, scale, gpu, execution=False):
     ):
         cv2.rectangle(frame, (x, y), (x + W - 1, y + 27), (15, 29, 43), -1)
         label(frame, title, x + 12, y + 19)
+    if locked:
+        label(frame, "P02   /   MOTION LOCKED", 12, 2 * H + 23, RED)
+        label(frame, "Monitor only    /    Q to quit", 12, 2 * H + 53, YELLOW)
+        return frame
     label(
         frame,
         "P02   /   LIVE CONTROL" if execution else "SHADOW   /   TX disabled",
@@ -177,6 +185,42 @@ def _shortcut_panels(execution=False):
             text = states[active]
         draw.ellipse((16, 19, 24, 27), fill=color)
         draw.text((33, 22), text, color, font, anchor="lm")
+        if active == "home_settling":
+            notice = (
+                "正在确认连续停稳 200 ms，恢复就绪后请重新按空格。无需按 R。    Q / Esc 退出"
+                if chinese
+                else "Waiting for 200 ms of stability. Press Space again when ready. No R needed.    Q / Esc quit"
+            )
+            draw.text((130, 22), notice, YELLOW, font, anchor="lm")
+            bars[active, True] = bars[active, False] = bar
+            continue
+        if active in ("home_paused", "home_required"):
+            notice = (
+                "确认现场后按 R 重新回位。空格和 P 不会启动运动。    Q / Esc 退出"
+                if chinese
+                else "Check the area. Press R to home again. Space and P disabled.    Q / Esc quit"
+            )
+            draw.text((130, 22), notice, YELLOW, font, anchor="lm")
+            bars[active, True] = bars[active, False] = bar
+            continue
+        if active in ("startup", "homing"):
+            notice = (
+                "先回位六轴，再调整夹爪。停稳后请重新按空格开始。    P 暂停    Q / Esc 退出"
+                if chinese
+                else "Homing joints, then gripper. Press Space only once ready.    P pause    Q / Esc quit"
+            )
+            draw.text((130, 22), notice, YELLOW, font, anchor="lm")
+            bars[active, True] = bars[active, False] = bar
+            continue
+        if active == "locked":
+            notice = (
+                "仅监控，未确认可恢复。禁止启动、继续和回位。   Q / Esc 退出"
+                if chinese
+                else "Monitor only. Start, resume and home disabled.    Q / Esc to quit"
+            )
+            draw.text((130, 22), notice, YELLOW, font, anchor="lm")
+            bars[active, True] = bars[active, False] = bar
+            continue
         x = 130
         for key, name in zip(keys, names, strict=True):
             width = int(draw.textlength(key, font)) + 18
@@ -220,13 +264,14 @@ def _shortcut_panels(execution=False):
 
 
 class ShadowPreview:
-    def __init__(self, shutdown, geometry, *, execution=False):
+    def __init__(self, shutdown, geometry, *, execution=False, home_on_start: bool = False):
         import tkinter as tk
 
         import torch
 
         self.window = tk.Tk()
         self.execution = execution
+        self._initial_phase = "startup" if home_on_start else "ready"
         self._owner = threading.get_ident()
         self._updates = deque(maxlen=1)
         self._last_status = None
@@ -262,7 +307,7 @@ class ShadowPreview:
         self._dispatch = dispatch
         bars, panel = _shortcut_panels(self.execution)
         self._bars = {state: ImageTk.PhotoImage(image) for state, image in bars.items()}
-        self._bar_state = ("ready" if self.execution else False, False)
+        self._bar_state = (self._initial_phase if self.execution else False, False)
         self._bar = tk.Label(self.window, image=self._bars[self._bar_state], borderwidth=0)
         self._bar.pack(before=self.image)
         self._help_image = ImageTk.PhotoImage(panel)
@@ -270,7 +315,9 @@ class ShadowPreview:
         if self.execution:
             self._status = tk.Label(self.window, anchor="w", bg="#101e2c", fg="#dae6f1", padx=14, pady=5)
             self._status.pack(fill="x")
-            self._focus(self.window.focus_get() is not None)
+            # An unmapped window has no focus yet. A real FocusOut always revokes motion.
+            if self.window.focus_get() is not None:
+                self._focus(True)
 
     def _focus(self, active: bool) -> None:
         if not active:
@@ -305,6 +352,8 @@ class ShadowPreview:
             self._stop()
         elif self._dispatch is not None:
             if command == "/help":
+                if self.execution and self._bar_state[0] == "locked":
+                    return
                 if self._help.winfo_manager():
                     self._help.place_forget()
                     return
@@ -333,6 +382,10 @@ class ShadowPreview:
         state = (session.phase, session.focused)
         if state != self._bar_state:
             self.history.clear()
+            if session.phase == "locked":
+                self._updates.clear()
+                self._last_live = None
+                self._help.place_forget()
             self._bar.configure(image=self._bars[state])
             self._bar_state = state
         rec = session.recorder
@@ -352,9 +405,14 @@ class ShadowPreview:
             f"Aborted {scores['aborted']}   Success {ratio}     P is not an emergency stop"
         )
         if text != self._last_status:
-            self._status.configure(text=text)
+            self._status.configure(
+                text=text,
+                fg="#ffba90" if session.phase == "locked" else "#dae6f1",
+                wraplength=2 * W - 32,
+                justify="left",
+            )
             self._last_status = text
-        if session.phase in ("homing", "stopping_home", "pausing", "ending") or (
+        if session.phase in ("startup", "homing", "stopping_home", "pausing", "ending", "locked") or (
             session.phase == "running" and not session.running
         ):
             packet = session.robot.latest
@@ -388,7 +446,16 @@ class ShadowPreview:
             else:
                 self.history.append(sample.state[12:15])
             frame = render(
-                sample, tcp, self.history, self.center, self.yaw, hz, self.scale, self.gpu, self.execution
+                sample,
+                tcp,
+                self.history,
+                self.center,
+                self.yaw,
+                hz,
+                self.scale,
+                self.gpu,
+                self.execution,
+                locked=self.execution and self._dispatch is not None and self._bar_state[0] == "locked",
             )
         self.photo = ImageTk.PhotoImage(Image.fromarray(frame))
         self.image.configure(image=self.photo)

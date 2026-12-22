@@ -333,6 +333,8 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
 
 #### 使用训练权重
 
+**正式执行一经授权启动，机械臂会在按空格之前自动回位。** 六轴先运动到配置姿态，停稳后夹爪调整到 5 mm。请在运行命令前核实当前负载、整段运动路径、夹爪间隙与物体落点，确认独立急停和现场恢复规程可用。程序直接发送关节目标，没有避障规划。只读预览不执行此动作。
+
 1. 先按上文验证只预测结果。执行入口要求完整的 `best_ema/`、上级 `run.json`、一致的任务、统计量和标定。在 `best_ema/evaluation.json` 中，训练步数 `step` 需为正整数，`val/action_mse` 需非负且有限。通过文件检查不能证明动作可安全执行。
 2. 仅在 P02 单臂独立接入、无其他控制程序、已核对起始姿态、运动范围和急停条件时，按上文配置普通模式的 1 Mbit/s CAN。程序不切换接口状态。默认 `allow_motion: false` 且 `gripper_effort: null`，直接启动会拒绝执行。正式启动的命令模板如下，夹爪力矩参数须按实物确认，SDK 单位为 0.001 N·m。
 
@@ -341,14 +343,17 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
      --robot.allow_motion=true --robot.gripper_effort="${PIPER_GRIPPER_EFFORT:?请先确认并设置夹爪力矩参数}"
    ```
 
-3. 连接、预热和等待阶段均不发送控制帧。**按空格或输入 `/start` 会启动真机执行。** 程序检查启动后的新观测，按需使能并核实六轴反馈，进入 CAN MOVE J，默认速度比例为 10%。关节和夹爪由 PiPER SDK V3 编码和限幅，程序不改写控制器速度上限或碰撞等级。
-4. 回位前在执行 YAML 的 `robot` 下填写 `home_joint_deg`（按 J1 到 J6 排列的六个角度，单位 °）和 `home_gripper_width_mm`（夹爪开度，单位 mm）。两项默认均为 `null`，R 不可用。只填一项、数值无效或目标会被 SDK 限幅时拒绝配置。`home_speed_percent` 默认为 10。先核实当前负载、整个关节运动路径和恢复开度时物体的落点。程序直接发送关节目标，未实现避障规划。
+3. 连接和预热期间不下发控制帧。[执行 YAML](configs/inference/piper_flowdp3_execute.yaml) 的 `robot.home_on_start: true` 让程序在预热完成、交互可用且新观测有效后自动回位一次。控制器必须先确认上一次运动已结束，当前六轴角度可以与配置目标不同。程序按需使能，核实六轴反馈并进入 CAN MOVE J。
+4. 启动和 R 共用 `home_joint_deg: [-0.3, 0.0, -0.6, -3.8, 12.6, 0.0]`（J1 至 J6，单位 °）、`home_gripper_width_mm: 5.0` 和 `home_speed_percent: 10`。SDK 开启原生限位，J2 的指令下限为 0°。配置缺项、数值无效或回位目标会被 SDK 截断时拒绝启动。程序不改写控制器速度上限或碰撞等级。
+5. 看到“等待开始”后再按空格或输入 `/start`。程序重新取得新观测，启动本轮实验与推理。回位时的空格不会排队。切换焦点、继续推理、标记结果和退出均不会自动回位。
 
 <a id="piper-live-keys"></a>
 
 #### 真机按键与操作顺序
 
 [交互控制](lerobot-main/src/lerobot/rollout/strategies/piper_session.py)沿用 LeRobot 的模型和 RTC 工作线程。执行 YAML 默认 `duration: 0`，一轮持续到手动结束或异常中止。四画面窗口获得焦点后直接按键。窗口失焦默认请求暂停，重新获得焦点不会启动运动。打开窗口时，启动、恢复和回位命令也要求窗口有焦点。无窗口运行时仅有终端命令，无法检测窗口失焦。
+
+启动时若窗口没有焦点，界面会显示“回位暂停”。核实现场后，选中窗口并按 R 重新发起回位。启动回位或手动回位中按 P 或失焦也会请求暂停，确认暂停后只能通过 R 重新回位。若显示“动作锁定”，请按下文的锁定流程处理。
 
 | 按键 | 终端命令 | 真机行为 |
 |---|---|---|
@@ -363,7 +368,17 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
 - **暂停后重来**。按 P，确认已暂停后按 R。未标记的实验计入 `aborted`。回位完成后按空格开启新实验。运行中或正在暂停时按 R 会被忽略，没有延迟执行的回位请求。回位期间 P 或失焦会中断回位，确认暂停后仅 R 可重新回位。
 - **完成实验**。空格结束，等待停稳，按 S 或 F。若希望回到初始位置，再按 R。成功率仅按本次会话中明确标记的成功与失败计算。
 
-**P 是软件暂停，现场须保留独立急停措施。** 已经提交的报文无法撤回。程序先撤销新目标权限。若有待停运动，使用 [SDK 规划控制](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/interface/piper_interface_v2.py) 请求暂停和终止当前规划，不发送继续旧轨迹、故障复位或失能指令。检查新鲜反馈、控制器到位标志、关节速度、角度与夹爪开度稳定性，持续 200 ms 才确认，2 秒内无法确认则故障退出。停止距离和实时 MOVE J 对规划指令的响应尚未在本机实测。不得仅凭软件暂停进入运动区域。硬件故障、外部控制、部分发送失败或过期目标会终止会话，不自动回位或恢复。
+**P 是软件暂停，现场须保留独立急停措施。** 程序先撤销新目标的发送权限。若有待停运动，程序通过 [SDK 规划控制](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/interface/piper_interface_v2.py) 请求暂停和终止当前规划。实测曾出现控制器报告待机后关节继续向原目标运动的情况。请勿仅凭窗口提示进入运动区域。
+
+| 阶段 | 控制程序的判断 |
+|---|---|
+| 推理下发 | 每帧发送前核对使能与 CAN MOVE J，禁止在待机模式下发送目标 |
+| 等待停止 | 最多观察 2 秒。独立检查反馈时效、六轴速度、角度和夹爪开度的稳定性。只有保持使能和 CAN MOVE J、稳定性和控制器到位标志都连续满足 200 ms，才允许正常暂停、结束或中断回位 |
+| 启动及 R 回位 | 每个阶段最多等待 15 秒。除上述确认条件外，六轴与回位目标的最大绝对误差须不超过 1°，再恢复夹爪并验证开度误差不超过 1 mm。停稳观察期间的角度变化限制仍为 0.1° |
+
+**动作锁定（LOCKED）**　停止期间观察到待机、启动前控制器报告未到位，或停止、回位确认超时时，程序清空推理队列。反馈正常时四画面继续刷新，显示锁定原因和当前控制器状态。若本会话已提交完整关节目标，还会显示与该目标的最大角度误差。误差小不代表已经停稳，不能解除锁定。
+
+锁定后空格、P、R 和对应终端命令均无效，不缓存请求。Q 或 Esc 可退出。即使反馈后来恢复，本次会话也不会重新使能、恢复推理或自动回位。现场须按已确认的设备恢复规程处理。硬件故障、反馈链路中断、外部控制或部分发送失败仍会终止会话。
 
 #### 实验数据
 
@@ -374,7 +389,7 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
 | `frames.parquet` | `state` 为 23 维同步反馈，`action` 为实际完整提交的 7 维 SDK 限幅目标，关节角用 rad，长度用 m，元素类型为 float32 |
 | `rgb/000000.png` | 640 × 480 原始 RGB，按 `frame_index` 关联 |
 | `depth/000000.png` | 同编号 16 位 Z16 原始深度，乘 `depth_scale_m` 转为米 |
-| `metadata.json` | 任务、权重路径、标定 ID、字段顺序、数量、暂停次数和结果。结果为 `success`、`failure`、`aborted` 或 `fault`。写入中的目录标识为 `incomplete` |
+| `metadata.json` | 任务、权重路径、标定 ID、字段顺序、数量、暂停次数和结果。结果为 `success`、`failure`、`aborted` 或 `fault`。实验中进入动作锁定时以 `fault` 结束归档，`motion_lock_reason` 记录原因。写入中的目录标识为 `incomplete` |
 
 `planned_ns` 是 10 Hz 控制时隙，`rgb_ns`、`depth_ns` 是对应图像时间。`state_ns` 对应反馈插值的深度时刻，`action_ns` 为整组命令提交完成时间，均为主机单调时钟纳秒。动作提交无法证明机械臂到位。初次等待、暂停、无动作或部分提交时，`action` 和 `action_ns` 为空，`action_valid=false`。通过 `phase`、`image_valid` 和 `error` 检查各帧。无有效状态时 `state` 为空，不用相邻帧填补。
 

@@ -7,8 +7,10 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+from lerobot.inference import PiperRTCInferenceEngine
 from lerobot.robots.piper import (
     MotionCancelledError,
+    MotionLockedError,
     PiperFollower,
     PiperFollowerConfig,
 )
@@ -30,12 +32,13 @@ def offline(monkeypatch):
     monkeypatch.setattr(PiperFollower, "connect", denied)
 
 
-def robot_at_home():
+def robot_at_home(*, home_on_start: bool = False) -> PiperFollower:
     robot = PiperFollower(
         PiperFollowerConfig(
             single_arm=True,
             allow_motion=True,
             gripper_effort=500,
+            home_on_start=home_on_start,
             home_joint_deg=[0.0] * 6,
             home_gripper_width_mm=12,
             home_speed_percent=7,
@@ -57,6 +60,8 @@ def robot_at_home():
         {"home_joint_deg": [0] * 5, "home_gripper_width_mm": 20},
         {"home_joint_deg": [np.nan] * 6, "home_gripper_width_mm": 10},
         {"home_speed_percent": 0},
+        {"home_on_start": True},
+        {"home_on_start": "false"},
     ],
 )
 def test_home_configuration(cfg):
@@ -134,24 +139,33 @@ def test_partial_group_cancel_never_replayed():
 def test_motion_bit_or_unstable_feedback_cannot_confirm_stop():
     robot = robot_at_home()
     robot.bus.status = lambda: (bytes.fromhex("0100010001000000"), True)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(MotionLockedError, match="unconfirmed"):
         robot._wait_still(timeout=0.24)
+    robot = robot_at_home()
     robot.bus.status = lambda: (bytes.fromhex("0100010000000000"), True)
     robot.bus.snapshot = lambda: [
         Cycle(time.monotonic_ns(), False, np.zeros(6), 0.012, dq=np.ones(6))
     ]
-    with pytest.raises(TimeoutError):
+    with pytest.raises(MotionLockedError, match="unconfirmed"):
         robot._wait_still(timeout=0.24)
 
 
-def new_session(preview=None):
-    robot = robot_at_home()
+def new_session(preview=None, *, home_on_start: bool = False):
+    robot = robot_at_home(home_on_start=home_on_start)
     strategy = PiperStrategy(PiperStrategyConfig(save_episode=False))
     strategy.log = Mock()
     strategy.preview = preview
     engine = Mock(failed=False, task="pick_place")
     strategy._engine = engine
     wrapper = SimpleNamespace(inner=robot)
+    if home_on_start:
+
+        def observe() -> None:
+            now = time.monotonic_ns()
+            robot.sample.metrics.update(planned_ns=now, depth_ns=now)
+            robot.sample.vectors = np.zeros((2048, 4), np.float32)
+
+        wrapper.get_observation = Mock(side_effect=observe)
     ctx = SimpleNamespace(
         runtime=SimpleNamespace(
             cfg=SimpleNamespace(autosteer_interval_s=0, play_sounds=False),
@@ -173,6 +187,406 @@ def wait_for(test, seconds=4):
     while not test():
         assert time.monotonic() < deadline
         time.sleep(0.003)
+
+
+def test_startup_requires_authorization_and_cannot_be_bypassed() -> None:
+    robot = robot_at_home(home_on_start=True)
+    robot.config.allow_motion = False
+    with pytest.raises(PermissionError):
+        robot.prepare_interaction()
+    robot.config.allow_motion = True
+    robot.config.home_joint_deg[1] = -2
+    with pytest.raises(ValueError, match="clipped"):
+        robot.prepare_interaction()
+    robot.config.home_joint_deg[1] = 0
+    robot.prepare_interaction()
+    with (
+        pytest.raises(PermissionError, match="startup home"),
+        robot.control(lambda: False),
+    ):
+        pytest.fail("policy must not control the arm before startup home")
+    assert not robot.bus.packets
+
+
+def test_startup_moves_once_then_waits_for_a_new_space() -> None:
+    session, strategy, robot = new_session(home_on_start=True)
+    ctrl = session.controller
+    assert "BEFORE /start" in session._render_banner()
+    assert ctrl.phase == Phase.STARTUP and not robot.bus.packets
+    assert not ctrl.start() and not ctrl.reset() and not ctrl.command("resume")
+
+    # Standby and disabled. Start away from home and only follow a submitted target.
+    def status(*, since: int = 0) -> tuple[bytes, bool]:
+        ids = dict(robot.bus.packets)
+        mode = "0100010000000000" if 0x151 in ids else "0000010000000000"
+        return bytes.fromhex(mode), 0x471 in ids
+
+    def feedback() -> list[Cycle]:
+        ids = dict(robot.bus.packets)
+        q = np.zeros(6) if 0x157 in ids else np.deg2rad([2, 1, -2, 0, 10, 3])
+        width = 0.012 if 0x159 in ids else 0.020
+        return [Cycle(time.monotonic_ns(), False, q, width, dq=np.zeros(6))]
+
+    robot.bus.status = status
+    robot.bus.snapshot = feedback
+    worker = threading.Thread(target=ctrl.serve, daemon=True)
+    worker.start()
+    try:
+        wait_for(lambda: 0x157 in dict(robot.bus.packets))
+        assert not ctrl.command("space") and not ctrl.episode
+        wait_for(lambda: 0x159 in dict(robot.bus.packets))
+        assert not ctrl.command("space") and not ctrl.reset()
+        wait_for(lambda: ctrl.phase == Phase.READY)
+        assert [k for k, _ in robot.bus.packets] == [
+            0x471,
+            0x151,
+            0x155,
+            0x156,
+            0x157,
+            0x159,
+        ]
+        assert not ctrl.episode and not ctrl.results
+        strategy.run.assert_not_called()
+        assert ctrl.reset()
+        wait_for(lambda: ctrl.phase == Phase.READY)
+        assert robot.bus.packets[6:] == robot.bus.packets[1:6]
+        assert ctrl.command("space")
+        wait_for(lambda: strategy.run.call_count == 1)
+    finally:
+        ctrl.stop()
+        worker.join(3)
+    assert not worker.is_alive() and not ctrl.failed
+
+
+@pytest.mark.parametrize(
+    "joint_delta,width,reason",
+    [(1.1, 0.012, "J4"), (0.0, 0.014, "Gripper")],
+)
+def test_drift_after_home_requires_r_before_another_space(
+    joint_delta: float, width: float, reason: str
+) -> None:
+    session, strategy, robot = new_session(home_on_start=True)
+    ctrl = session.controller
+    ctrl._prepare_startup()
+    ctrl._step(Phase.STARTUP)
+    assert ctrl.phase == Phase.READY
+    packets = list(robot.bus.packets)
+    snapshot = robot.bus.snapshot
+    robot.bus.snapshot = lambda: [
+        Cycle(
+            time.monotonic_ns(),
+            False,
+            np.deg2rad([0, 0, 0, joint_delta, 0, 0]),
+            width,
+            dq=np.zeros(6),
+        )
+    ]
+    ctrl._step(Phase.READY)
+    assert ctrl.phase == Phase.HOME_REQUIRED and reason in ctrl.message
+    robot.bus.snapshot = snapshot
+    assert not ctrl.command("space") and not ctrl.command("resume")
+    strategy.run.assert_not_called()
+    assert not ctrl.episode and not ctrl.results and robot.bus.packets == packets
+    assert ctrl.reset()
+    ctrl._step(Phase.HOMING)
+    assert ctrl.phase == Phase.READY and ctrl.command("space")
+    assert robot.bus.packets == packets * 2
+
+
+@pytest.mark.parametrize("pause_during_preflight", [False, True])
+def test_drift_between_space_and_fresh_observation_blocks_control(
+    pause_during_preflight: bool,
+) -> None:
+    session, strategy, robot = new_session(home_on_start=True)
+    ctrl = session.controller
+    ctrl._prepare_startup()
+    ctrl._step(Phase.STARTUP)
+    packets = list(robot.bus.packets)
+    assert ctrl.command("space")
+
+    strategy._engine = Mock(spec=PiperRTCInferenceEngine, failed=False)
+    strategy.run.side_effect = lambda ctx: PiperStrategy.run(strategy, ctx)
+    strategy._run_policy = Mock()
+    observe = strategy.wait_for_observation
+    if pause_during_preflight:
+        with patch.object(
+            strategy,
+            "wait_for_observation",
+            side_effect=lambda ctx: ctrl.command("pause"),
+        ):
+            ctrl._step(Phase.RUNNING)
+        assert ctrl.phase == Phase.PAUSING
+        ctrl._step(Phase.PAUSING)
+        assert ctrl.phase == Phase.PAUSED and ctrl.command("resume")
+
+    def preflight(ctx) -> None:
+        observe(ctx)
+        robot.bus.snapshot = lambda: [
+            Cycle(time.monotonic_ns(), False, np.zeros(6), 0.015, dq=np.zeros(6))
+        ]
+
+    with patch.object(strategy, "wait_for_observation", side_effect=preflight):
+        ctrl._step(Phase.RUNNING)
+    strategy._run_policy.assert_not_called()
+    assert ctrl.phase == Phase.HOME_REQUIRED and not ctrl.episode
+    assert ctrl.results["aborted"] == 1
+    assert robot.bus.packets == packets
+    assert strategy.before_control is None
+
+
+def test_resume_away_from_home_does_not_request_home() -> None:
+    session, strategy, robot = new_session(home_on_start=True)
+    ctrl = session.controller
+    ctrl.phase = Phase.PAUSED
+    ctrl.episode = True
+    robot.home_readiness = Mock(side_effect=AssertionError("resume is not a new trial"))
+    strategy.run.side_effect = lambda ctx: ctrl.command("pause")
+    assert ctrl.command("resume")
+    ctrl._step(Phase.RUNNING)
+    assert ctrl.phase == Phase.PAUSING and not robot.bus.packets
+    strategy.run.assert_called_once()
+    robot.home_readiness.assert_not_called()
+
+
+@pytest.mark.parametrize("already_pressed_space", [False, True])
+def test_speed_spike_does_not_latch_home_or_replay_space(
+    already_pressed_space: bool,
+) -> None:
+    session, strategy, robot = new_session(home_on_start=True)
+    ctrl = session.controller
+    ctrl._prepare_startup()
+    ctrl._step(Phase.STARTUP)
+    packets = list(robot.bus.packets)
+    samples = [Cycle(0, False, np.zeros(6), 0.012, dq=np.array([0, 0, 0, 0, 0, 0.13]))]
+    robot.bus.snapshot = lambda: samples
+    if already_pressed_space:
+        assert ctrl.command("space")
+    ctrl._step(ctrl.phase)
+    assert ctrl.phase == Phase.HOME_SETTLING and not ctrl.episode
+    for command in ("space", "start", "resume", "toggle", "reset"):
+        assert not ctrl.command(command)
+    for i in range(1, 41):
+        samples.append(Cycle(i * 5_000_000, False, np.zeros(6), 0.012, dq=np.zeros(6)))
+    ctrl._step(Phase.HOME_SETTLING)
+    assert ctrl.phase == Phase.HOME_SETTLING
+    samples.append(Cycle(205_000_000, False, np.zeros(6), 0.012, dq=np.zeros(6)))
+    ctrl._step(Phase.HOME_SETTLING)
+    assert ctrl.phase == Phase.READY and ctrl._segment_stop.is_set()
+    assert robot.bus.packets == packets and not ctrl.episode
+    strategy.run.assert_not_called()
+    assert ctrl.command("space") and ctrl.phase == Phase.RUNNING
+
+
+def test_drift_and_controller_fault_still_block_while_settling() -> None:
+    session, _, robot = new_session(home_on_start=True)
+    ctrl = session.controller
+    ctrl._prepare_startup()
+    ctrl._step(Phase.STARTUP)
+    ctrl.phase = Phase.HOME_SETTLING
+    robot.bus.snapshot = lambda: [
+        Cycle(time.monotonic_ns(), False, np.zeros(6), 0.014, dq=np.ones(6))
+    ]
+    ctrl._step(Phase.HOME_SETTLING)
+    assert ctrl.phase == Phase.HOME_REQUIRED and "Gripper" in ctrl.message
+    assert not ctrl.command("space")
+    robot.bus.status = lambda: (bytes.fromhex("0100010001000000"), True)
+    with pytest.raises(MotionLockedError, match="arrival not confirmed"):
+        robot.home_readiness(settling=True)
+
+
+def test_probe_and_session_need_a_full_fresh_stationary_window() -> None:
+    stationary_window = PiperFollower.stationary_window
+
+    stamps = [i * 5_000_000 for i in range(43)]
+    samples = [Cycle(ns, False, np.zeros(6), 0.005, dq=np.zeros(6)) for ns in stamps]
+    samples[1].dq[5] = 0.13
+    pose, reason = stationary_window(samples[:-1], 0)
+    assert pose is None and "J6 speed" in reason
+    pose, reason = stationary_window(samples, stamps[2])
+    assert not reason and np.array_equal(pose, np.zeros(6))
+    assert stationary_window(samples, stamps[3])[0] is None
+    assert "intervals" in stationary_window(samples[:10] + samples[20:], 0)[1]
+    samples[-1].q[3] = np.deg2rad(0.101)
+    assert "J4 span" in stationary_window(samples, 0)[1]
+
+
+@pytest.mark.parametrize("case", ["cancel", "timeout", "not_arrived"])
+def test_probe_rejects_home_before_enabling(case: str) -> None:
+    from piper_startup_probe import StartupFollower
+
+    robot = StartupFollower(robot_at_home(home_on_start=True).config)
+    attach(robot)
+    robot.origin = np.zeros(6)
+    robot._homing = True
+    robot._cancel = (
+        Mock(side_effect=[False, True]) if case == "cancel" else lambda: False
+    )
+    if case == "not_arrived":
+        robot.bus.status = lambda: (bytes.fromhex("0100010001000000"), True)
+    clock = Mock()
+    clock.monotonic_ns.side_effect = [0, 0, 5_000_000, 2_000_000_000]
+    error, match = {
+        "cancel": (MotionCancelledError, "revoked"),
+        "timeout": (MotionLockedError, "timed out"),
+        "not_arrived": (MotionLockedError, "arrival not confirmed"),
+    }[case]
+    with patch("piper_startup_probe.time", clock), pytest.raises(error, match=match):
+        robot._stationary_pose()
+    assert not robot.bus.packets
+
+
+def test_startup_probe_uses_verified_frame_and_blocks_model_commands() -> None:
+    from piper_startup_probe import StartupFollower, StartupStrategy, frame_12_home
+
+    angles = [-2.12, 0.0, 0.0, 5.638, 15.239, 9.807]
+    rows = [{} for _ in range(12)] + [
+        {
+            "frame_index": 12,
+            "trainable": True,
+            "action_valid": True,
+            "action_source": "observed",
+            "target_q": np.deg2rad(angles),
+            "target_width_m": 0.024,
+            "planned_ns": 1_200_000_000,
+        }
+    ]
+    assert frame_12_home(rows) == angles
+    rows[12]["target_q"][3] += 0.01
+    with pytest.raises(ValueError, match="unexpected frame 12"):
+        frame_12_home(rows)
+
+    robot = StartupFollower(
+        PiperFollowerConfig(
+            single_arm=True,
+            allow_motion=True,
+            home_on_start=True,
+            home_joint_deg=angles,
+            home_gripper_width_mm=5,
+            gripper_effort=500,
+        )
+    )
+    attach(robot)
+    strategy = StartupStrategy(PiperStrategyConfig())
+    row = {"dispatch_allowed": True}
+    strategy._dispatch(Mock(), row)
+    assert not row["dispatch_allowed"]
+    with pytest.raises(PermissionError, match="blocks policy"):
+        robot.send_action(target())
+    with pytest.raises(PermissionError, match="confirmed homing"):
+        robot.configure()
+    assert not robot.bus.packets
+
+
+@pytest.mark.parametrize("command", ["toggle", "blur"])
+def test_startup_interruption_requires_manual_home(command: str) -> None:
+    session, strategy, robot = new_session(home_on_start=True)
+    ctrl = session.controller
+    worker = threading.Thread(target=ctrl.serve, daemon=True)
+    worker.start()
+    try:
+        wait_for(lambda: 0x157 in dict(robot.bus.packets))
+        assert ctrl.command(command)
+        wait_for(lambda: ctrl.phase == Phase.HOME_PAUSED)
+        assert ctrl.command("focus")
+        assert not ctrl.command("toggle") and not ctrl.start()
+        assert [k for k, _ in robot.bus.packets] == [
+            0x151,
+            0x155,
+            0x156,
+            0x157,
+            0x150,
+            0x150,
+        ]
+        assert ctrl.reset()
+        wait_for(lambda: ctrl.phase == Phase.READY)
+        assert not ctrl.episode and not ctrl.results
+        strategy.run.assert_not_called()
+    finally:
+        ctrl.stop()
+        worker.join(3)
+    assert not worker.is_alive() and not ctrl.failed
+
+
+def test_unfocused_startup_never_moves_on_focus() -> None:
+    session, strategy, robot = new_session(Mock(), home_on_start=True)
+    ctrl = session.controller
+    worker = threading.Thread(target=ctrl.serve, daemon=True)
+    worker.start()
+    try:
+        wait_for(lambda: ctrl.phase == Phase.HOME_PAUSED)
+        assert ctrl.command("focus") and not ctrl.command("space")
+        assert not ctrl.command("resume") and ctrl.phase == Phase.HOME_PAUSED
+    finally:
+        ctrl.stop()
+        worker.join(3)
+    assert not worker.is_alive() and not ctrl.failed and not robot.bus.packets
+    strategy.run.assert_not_called()
+
+
+@pytest.mark.parametrize("event", ["stop", "display_failure"])
+def test_first_preview_can_abort_before_startup_motion(event: str) -> None:
+    preview = Mock()
+    session, strategy, robot = new_session(preview, home_on_start=True)
+    ctrl = session.controller
+
+    def first_view(controller) -> None:
+        assert controller.command("focus")
+        if event == "display_failure":
+            raise RuntimeError("display unavailable")
+        controller.stop()
+
+    preview.refresh.side_effect = first_view
+    ctrl.serve()
+    assert ctrl.stopped and ctrl.failed == (event == "display_failure")
+    assert not robot.bus.packets and not ctrl.episode
+    strategy.run.assert_not_called()
+
+
+def test_pause_while_waiting_for_first_camera_frame_revokes_startup() -> None:
+    session, strategy, robot = new_session(home_on_start=True)
+    ctrl = session.controller
+    entered = threading.Event()
+    release = threading.Event()
+    observe = ctrl._ctx.hardware.robot_wrapper.get_observation.side_effect
+
+    def blocked_observation() -> None:
+        entered.set()
+        assert release.wait(2)
+        observe()
+
+    ctrl._ctx.hardware.robot_wrapper.get_observation.side_effect = blocked_observation
+    worker = threading.Thread(target=ctrl.serve, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(2) and ctrl.command("toggle")
+        release.set()
+        wait_for(lambda: ctrl.phase == Phase.HOME_PAUSED)
+        assert not ctrl.start() and not ctrl.command("resume")
+    finally:
+        release.set()
+        ctrl.stop()
+        worker.join(3)
+    assert not worker.is_alive() and not ctrl.failed and not robot.bus.packets
+    strategy.run.assert_not_called()
+
+
+def test_startup_gripper_timeout_locks_out_policy() -> None:
+    session, strategy, robot = new_session(home_on_start=True)
+    ctrl = session.controller
+    robot.config.home_gripper_width_mm = 5
+    wait = robot._wait_still
+    robot._wait_still = lambda **kw: wait(**(kw | {"timeout": 0.4}))
+    worker = threading.Thread(target=ctrl.serve, daemon=True)
+    worker.start()
+    try:
+        wait_for(lambda: ctrl.phase == Phase.LOCKED)
+        assert 0x159 in dict(robot.bus.packets)
+        assert not ctrl.start() and not ctrl.reset() and not ctrl.episode
+        strategy.run.assert_not_called()
+    finally:
+        ctrl.stop()
+        worker.join(3)
+    assert not worker.is_alive() and not ctrl.failed
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure"])
@@ -380,7 +794,7 @@ def test_cuda_archive_interaction(tmp_path, record):
     if not torch.cuda.is_available() or not EPISODE.is_dir():
         pytest.skip("needs CUDA and local archive")
     _, ws, rows = review(EPISODE)
-    robot = robot_at_home()
+    robot = robot_at_home(home_on_start=True)
     robot.config.output = tmp_path
     robot.root = tmp_path / "session"
     robot.root.mkdir()
@@ -451,6 +865,10 @@ def test_cuda_archive_interaction(tmp_path, record):
         strategy.log.on_row = capture_step
         worker = threading.Thread(target=ctrl.serve, daemon=True)
         worker.start()
+        wait_for(lambda: ctrl.phase == Phase.READY or ctrl.failed, 10)
+        assert not ctrl.failed, ctrl.failure_traceback
+        assert [k for k, _ in robot.bus.packets] == [0x151, 0x155, 0x156, 0x157, 0x159]
+        assert not ctrl.episode and not latencies
         assert ctrl.start()
         wait_for(lambda: ctrl.phase == Phase.PAUSED or ctrl.failed, 25)
         assert not ctrl.failed, ctrl.failure_traceback
@@ -495,9 +913,9 @@ def test_disable_between_segments_never_auto_enables():
     with robot.control(lambda: False):
         pass
     robot.bus.status = lambda **kw: (bytes.fromhex("0100010000000000"), False)
-    with pytest.raises(RuntimeError, match="lost P02"):
+    with pytest.raises(MotionLockedError, match="lost P02"):
         robot.check_idle()
-    with pytest.raises(RuntimeError, match="lost P02"):
+    with pytest.raises(PermissionError):
         robot.home(lambda: False)
     assert [k for k, _ in robot.bus.packets] == [0x151]
 
@@ -518,25 +936,59 @@ def test_unconfirmed_pause_is_terminal():
     assert ctrl.results["fault"] == 1
 
 
-def test_p02_standby_after_pause_locks_out_resume_and_home():
-    """Replay the two 0x2A1 states from the physical single-target probe, using memory CAN."""
+@pytest.mark.parametrize("command", ["pause", "blur", "end"])
+def test_p02_standby_after_pause_locks_out_resume_and_home(command):
+    """Replay the status and angles from the single-target probe with no real bus."""
     session, strategy, robot = new_session()
     ctrl = session.controller
+    goal = [-2.120, 0.0, 0.0, 5.638, 15.239, 9.807]
+    final = [-2.078, 0.0, 0.0, 5.637, 15.219, 9.814]
+    rec = Mock(active=False)
+    ctrl.recorder = rec
 
     def run(ctx):
         with robot.control(ctx.runtime.shutdown_event.is_set):
             robot.sample.metrics["deadline_ns"] = time.monotonic_ns() + 100_000_000
-            robot.send_action(target())
+            robot.send_action(
+                dict(zip(target(), [*np.deg2rad(goal), 0.0], strict=True))
+            )
             robot.bus.status = lambda: (bytes.fromhex("0100010001000000"), True)
-            assert ctrl.command("pause")
+            assert ctrl.command(command)
+            robot.bus.snapshot = lambda: [
+                Cycle(
+                    time.monotonic_ns(), False, np.deg2rad(final), 0.0, dq=np.zeros(6)
+                )
+            ]
             robot.bus.status = lambda: (bytes.fromhex("0000010001000000"), True)
 
     strategy.run.side_effect = run
     assert ctrl.start()
-    ctrl.serve()
-    assert ctrl.failed and ctrl.phase == Phase.FAULT
-    assert "CAN MOVE J" in ctrl.failure_traceback
-    assert not ctrl.command("resume") and not ctrl.reset() and not ctrl.start()
+    worker = threading.Thread(target=ctrl.serve, daemon=True)
+    worker.start()
+    try:
+        wait_for(lambda: ctrl.phase == Phase.LOCKED and "0.042" in ctrl.message)
+        assert worker.is_alive() and not ctrl.stopped
+        assert "standby" in ctrl.message and "not at target" in ctrl.message
+        assert "within 0.1 deg" in ctrl.message
+        assert ctrl._segment_stop.is_set() and robot._motion_pending
+        assert ctrl.results["fault"] == 1
+        rec.end.assert_called_once_with("fault", 0, lock_reason=ctrl.lock_reason)
+        strategy._engine.reset.assert_called()
+        # Later good feedback neither restarts control nor permits a queued command.
+        robot.bus.status = lambda: (bytes.fromhex("0100010000000000"), True)
+        current = strategy.on_idle.call_count
+        wait_for(lambda: strategy.on_idle.call_count > current + 1)
+        assert ctrl.command("focus")
+        for key in ("resume", "start", "space", "reset", "toggle", "success"):
+            assert not ctrl.command(key)
+        assert ctrl.phase == Phase.LOCKED and "standby" in ctrl.lock_reason
+        with pytest.raises(PermissionError), robot.control(lambda: False):
+            pytest.fail("driver must independently latch the loss of control")
+    finally:
+        ctrl.stop()
+        worker.join(3)
+    assert not worker.is_alive() and not ctrl.failed
+    assert strategy.run.call_count == 1
     assert [key for key, _ in robot.bus.packets] == [
         0x151,
         0x155,
@@ -546,6 +998,111 @@ def test_p02_standby_after_pause_locks_out_resume_and_home():
         0x150,
         0x150,
     ]
+
+
+@pytest.mark.parametrize("home_on_start", [False, True])
+def test_startup_with_unconfirmed_arrival_is_read_only(home_on_start: bool) -> None:
+    session, strategy, robot = new_session(home_on_start=home_on_start)
+    ctrl = session.controller
+    robot.bus.status = lambda: (bytes.fromhex("0000010001000000"), True)
+    worker = threading.Thread(target=ctrl.serve, daemon=True)
+    worker.start()
+    try:
+        wait_for(lambda: ctrl.phase == Phase.LOCKED and "not at target" in ctrl.message)
+        assert "error" not in ctrl.message  # no previous target in this process
+        assert not ctrl.start() and not ctrl.reset() and not ctrl.command("resume")
+        assert not ctrl.episode and not robot.bus.packets
+        strategy.run.assert_not_called()
+        robot.bus.failure = RuntimeError("receiver disconnected")
+        wait_for(lambda: ctrl.stopped)
+        assert ctrl.failed and ctrl.phase == Phase.FAULT
+    finally:
+        ctrl.stop()
+        worker.join(3)
+    assert not worker.is_alive() and not robot.bus.packets
+
+
+def test_standby_cannot_be_hidden_by_later_can_mode():
+    robot = robot_at_home()
+    robot.bus.status = Mock(
+        side_effect=[(bytes.fromhex("0000010001000000"), True)]
+        + [(bytes.fromhex("0100010000000000"), True)] * 100
+    )
+    with pytest.raises(MotionLockedError, match="standby"):
+        robot._wait_still(timeout=0.5)
+    assert robot.bus.status.call_count > 2 and not robot.bus.packets
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_mode_loss_at_dispatch_never_finishes_a_partial_target(partial):
+    session, strategy, robot = new_session()
+    ctrl = session.controller
+
+    def run(ctx):
+        with robot.control(ctx.runtime.shutdown_event.is_set):
+            robot.sample.metrics["deadline_ns"] = time.monotonic_ns() + 100_000_000
+            before = [(bytes.fromhex("0100010000000000"), True)] if partial else []
+            robot.bus.status = Mock(
+                side_effect=before + [(bytes.fromhex("0000010001000000"), True)] * 100
+            )
+            robot.send_action(target())
+
+    strategy.run.side_effect = run
+    assert ctrl.start()
+    worker = threading.Thread(target=ctrl.serve, daemon=True)
+    worker.start()
+    try:
+        wait_for(lambda: ctrl.phase in (Phase.FAULT, Phase.LOCKED))
+        assert ctrl.phase == (Phase.FAULT if partial else Phase.LOCKED)
+        assert not ctrl.reset() and not ctrl.command("resume")
+    finally:
+        ctrl.stop()
+        worker.join(3)
+    assert not worker.is_alive()
+    assert ctrl.failed == partial
+    expected = [0x151, 0x155, 0x150, 0x150] if partial else [0x151]
+    assert [k for k, _ in robot.bus.packets] == expected
+
+
+@pytest.mark.parametrize(
+    "error_deg,arrived,allowed",
+    [
+        (0.999, True, True),
+        (1.000, True, True),
+        (1.001, True, False),
+        (0.042, False, False),
+    ],
+)
+def test_home_requires_position_tolerance_and_arrival(error_deg, arrived, allowed):
+    robot = robot_at_home()
+    robot.bus.snapshot = lambda: [
+        Cycle(
+            time.monotonic_ns(),
+            False,
+            np.deg2rad([0, 0, 0, 0, error_deg, 0]),
+            0.012,
+            dq=np.zeros(6),
+        )
+    ]
+    # Shorten the test clock only. Both real SDK control groups go to MemoryBus.
+    wait = robot._wait_still
+    robot._wait_still = lambda **kw: wait(**(kw | {"timeout": 0.35}))
+    send = robot.bus.send
+
+    def submit(key, payload):
+        send(key, payload)
+        if key == 0x157 and not arrived:
+            robot.bus.status = lambda: (bytes.fromhex("0100010001000000"), True)
+
+    robot.bus.send = submit
+    if allowed:
+        robot.home(lambda: False)
+    else:
+        with pytest.raises(MotionLockedError, match="home"):
+            robot.home(lambda: False)
+    assert (0x159 in dict(robot.bus.packets)) == allowed
+    expected = "within" if error_deg <= 1 else "outside"
+    assert f"{expected} 1 deg" in robot.monitor_status()
 
 
 def test_actual_session_with_console_and_aborted_trial():
@@ -611,6 +1168,17 @@ def test_hidden_tk_paints_all_live_states():
                 and ui.photo.width() == 960
                 and ui.photo.height() == 796
             )
+            if phase == Phase.LOCKED:
+                previous = ui.photo
+                robot.latest = sample(1, sent=False)
+                robot.latest.xyz = obs.xyz
+                robot.latest.vectors = obs.vectors
+                ctrl.message = "P02 entered standby during stop"
+                ui.refresh(ctrl)
+                assert (
+                    ui.photo is not previous and ui._status.cget("text") == ctrl.message
+                )
+                assert not ctrl.command("toggle") and not ctrl.reset()
         ctrl.phase = Phase.RUNNING
         ui._focus(True)
         ui._focus(False)

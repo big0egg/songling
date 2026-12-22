@@ -1,6 +1,7 @@
 """Single-target PiPER commissioning probe. Run from the project root.
 
 Default: archived RGB-D, CUDA and simulated CAN. --observe: live receive-only.
+--check-start: isolated P02, live CAN feedback only. Exit after checking frame 12.
 --live: separate on-site confirmation, one prevalidated frame 12 joint target,
 automatic P request on motion, no automatic return. Model outputs are never sent.
 In the focused window use Space for start/end, P for pause/resume, R for
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import gzip
 import json
 import math
 import struct
@@ -53,6 +55,110 @@ from test_piper_execution import (
 # These are dummy feedback and opening for the simulator only.
 _SIM_START = [-2.12, 0.0, 0.0, 8.1, 15.239, 9.807]
 _FRAME_12_MDEG = (-2120, 0, 0, 5638, 15239, 9807)
+_START_LIMIT_DEG = 6.0
+
+
+def check_live_start(output: Path = Path("data/inference/probes/start")) -> dict:
+    """Measure the current start envelope. No follower, enable, home or policy."""
+    import can
+    import pyarrow.parquet as pq
+    from lerobot.cameras.realsense.rgbd_stream import HostClock
+    from lerobot.scripts.piper_record import PassiveLog
+
+    rows = (
+        pq.read_table(
+            EPISODE / "frames.parquet",
+            columns=[
+                "frame_index",
+                "trainable",
+                "action_valid",
+                "action_source",
+                "target_q",
+                "target_width_m",
+                "planned_ns",
+            ],
+        )
+        .slice(0, 13)
+        .to_pylist()
+    )
+    _, action = selected(rows, 12, 1)[0]
+    target = np.rad2deg([action[name] for name in KEYS[:6]])
+    if tuple(np.rint(target * 1000)) != _FRAME_12_MDEG:
+        raise ValueError("recording differs from the reviewed frame 12")
+    root = output / str(time.time_ns())
+    root.mkdir(parents=True, exist_ok=False)
+    clock = HostClock.now()
+    with PassiveLog(root, "can0", clock.offset, single_arm=True) as receiver:
+        time.sleep(3.0)
+        samples = receiver.snapshot()
+        age_ms = (time.monotonic_ns() - samples[-1].ns) / 1e6
+
+    if any(s.reason or s.q is None or s.dq is None for s in samples):
+        raise RuntimeError("incomplete P02 feedback")
+    q = np.rad2deg([s.q for s in samples])
+    dq = np.asarray([s.dq for s in samples])
+    if not np.isfinite(q).all() or not np.isfinite(dq).all():
+        raise RuntimeError("invalid P02 feedback")
+    status = []
+    drives = {}
+    with gzip.open(root / "can.log.gz", "rt", encoding="ascii") as stream:
+        for msg in can.CanutilsLogReader(stream):
+            key = msg.arbitration_id
+            stamp = round(msg.timestamp * 1e6) * 1000 + clock.offset
+            if 0x150 <= key <= 0x17F or key in (0x470, 0x471):
+                raise RuntimeError("external control traffic on P02")
+            if stamp < samples[0].ns:
+                continue
+            if key == 0x2A1:
+                status.append((stamp, bytes(msg.data)))
+            elif 0x261 <= key <= 0x266:
+                drives[key] = (stamp, msg.data[5])
+    if not status or len(drives) != 6 or any(len(data) != 8 for _, data in status):
+        raise RuntimeError("missing controller or motor status")
+    oldest = min(status[-1][0], *(stamp for stamp, _ in drives.values()))
+    if samples[-1].ns - oldest >= 100_000_000 or not -1 <= age_ms < 100:
+        raise RuntimeError("stale P02 feedback")
+
+    delta = target - q[-1]
+    span = np.ptp(q, axis=0)
+    speed = float(np.max(np.abs(dq)))
+    reasons = []
+    if (
+        samples[-1].ns - samples[0].ns < 200_000_000
+        or max(np.diff([s.ns for s in samples]), default=0) > 50_000_000
+        or speed > 0.03
+        or np.max(span) > 0.1
+    ):
+        reasons.append("standstill not confirmed")
+    if any(d[0] not in (0, 1) or d[1] or d[3] or d[4] or any(d[6:]) for _, d in status):
+        reasons.append("controller state or previous arrival unconfirmed")
+    if any(bits & ~0x40 for _, bits in drives.values()):
+        reasons.append("motor fault")
+    for axis, error in enumerate(delta, 1):
+        if abs(error) > _START_LIMIT_DEG:
+            reasons.append(
+                f"J{axis} differs by {abs(error):.3f} deg (limit {_START_LIMIT_DEG:g})"
+            )
+    report = {
+        "stage": "live_start_check_only",
+        "directory": str(root),
+        "action_authorized": False,
+        "feedback_samples": len(samples),
+        "current_deg": q[-1].round(3).tolist(),
+        "frame_12_deg": target.round(3).tolist(),
+        "delta_deg": delta.round(3).tolist(),
+        "span_deg": span.round(3).tolist(),
+        "max_abs_speed_rad_s": speed,
+        "controller_status": status[-1][1].hex(),
+        "enabled": [bool(drives[k][1] & 0x40) for k in sorted(drives)],
+        "raw_width_mm": round(samples[-1].raw_width * 1000, 3),
+        "blockers": reasons,
+        "link": receiver.counters,
+    }
+    (root / "start_check.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n"
+    )
+    return report
 
 
 class SimBus(MemoryBus):
@@ -138,7 +244,10 @@ class ProbeFollower(FixtureFollower):
             or np.max(np.abs(actual.dq)) > 0.03
         ):
             raise RuntimeError("stationary six-axis feedback required")
-        if not np.isfinite(q).all() or np.max(np.abs(q - self.target_deg)) > 6:
+        if (
+            not np.isfinite(q).all()
+            or np.max(np.abs(q - self.target_deg)) > _START_LIMIT_DEG
+        ):
             raise RuntimeError("frame 12 exceeds the approved start envelope")
         if self.mode == "live" and self.config.home_joint_deg is not None:
             expected = np.rad2deg([self.return_action[k] for k in KEYS[:6]])
@@ -390,7 +499,7 @@ def build_robot(mode, rows, output, start=None, home=None, opening=None, effort=
     )
     cls = ArchiveProbe if mode == "archive" else ProbeFollower
     robot = cls(config, rows, start, mode)
-    if mode == "live" and np.max(np.abs(robot.target_deg - start)) > 6:
+    if mode == "live" and np.max(np.abs(robot.target_deg - start)) > _START_LIMIT_DEG:
         raise ValueError("start too far from the frame 12 goal")
     robot.rows = rows
     return robot
@@ -432,9 +541,10 @@ def mark_preview(preview, mode):
         "archive": "OFFLINE / Simulated CAN",
         "observe": "READ ONLY / No TX",
         "live": "LIVE P02 / Single target",
+        "startup": "LIVE P02 / Home only",
     }[mode]
     preview.window.title(f"{title} | PiPER test | Model output blocked")
-    color = "#ff9999" if mode == "live" else "#7ae4cf"
+    color = "#ff9999" if mode in ("live", "startup") else "#7ae4cf"
     badge = tk.Label(preview.image, text=title, anchor="w", bg="#08111c", fg=color)
     badge.place(x=10, y=2 * H + 3, width=264, height=26)
     badge.lower(preview._help)
@@ -550,6 +660,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     transport = parser.add_mutually_exclusive_group()
     transport.add_argument(
+        "--check-start",
+        action="store_true",
+        help="check live P02 feedback only and exit without TX",
+    )
+    transport.add_argument(
         "--observe", action="store_true", help="real RGB-D and receive-only CAN"
     )
     transport.add_argument(
@@ -562,6 +677,22 @@ def main():
     parser.add_argument("--home-width-mm", type=float)
     parser.add_argument("--home-effort", type=int)
     args = parser.parse_args()
+    if args.check_start:
+        if any(
+            v is not None
+            for v in (
+                args.start_deg,
+                args.home_deg,
+                args.home_width_mm,
+                args.home_effort,
+            )
+        ):
+            parser.error("--check-start accepts no motion parameters")
+        report = check_live_start()
+        print(json.dumps(report, indent=2))
+        if report["blockers"]:
+            raise SystemExit(2)
+        return
     mode = "live" if args.live else "observe" if args.observe else "archive"
     run(
         mode,

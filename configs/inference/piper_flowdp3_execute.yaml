@@ -4,9 +4,10 @@ robot:
   allow_motion: false
   speed_percent: 10
   gripper_effort: null
-  # R requires a site-validated six-joint target and gripper opening.
-  home_joint_deg: null
-  home_gripper_width_mm: null
+  # With motion authorized, startup moves BEFORE Space. R uses the same target.
+  home_on_start: true
+  home_joint_deg: [-0.3, 0.0, -0.6, -3.8, 12.6, 0.0]
+  home_gripper_width_mm: 5.0
   home_speed_percent: 10
   interface: can0
   workspace: data/runs/v03/workspace.json

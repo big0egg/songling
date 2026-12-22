@@ -142,6 +142,7 @@ class InteractiveSession:
         else:
             self.controller = RolloutController(strategy, ctx, on_event=self._on_event)
         self._runtime = ctx.runtime
+        self._home_on_start = live_piper and self.controller.robot.config.home_on_start
         self._prediction_only = strategy.config.prediction_only
         self._lifecycle_only = strategy.config.lifecycle_only
         self._play_sounds = ctx.runtime.cfg.play_sounds
@@ -454,6 +455,12 @@ class InteractiveSession:
     def _render_banner(self) -> str:
         if self._prediction_only:
             return f"Prediction only (TX disabled). Waiting for /start.\n{self._render_help()}"
+        if self._home_on_start:
+            return (
+                "P02 LIVE CONTROL. Automatic joint and gripper motion BEFORE /start. "
+                "Wait for ready, then press Space or enter /start.\n"
+                f"{self._render_help()}"
+            )
         if self._lifecycle_only:
             return f"P02 LIVE CONTROL. /start, /resume and /reset permit motion.\n{self._render_help()}"
         return (

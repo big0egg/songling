@@ -11,7 +11,7 @@ from threading import Thread
 from typing import TYPE_CHECKING
 
 from lerobot.datasets.piper import load_task
-from lerobot.robots.piper import MotionCancelledError
+from lerobot.robots.piper import MotionCancelledError, MotionLockedError
 
 from ..controller import RolloutController, RolloutEvent
 from .piper_recorder import PiperRecorder
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 class Phase(StrEnum):
+    STARTUP = "startup"
     READY = "ready"
     RUNNING = "running"
     PAUSING = "pausing"
@@ -33,9 +34,15 @@ class Phase(StrEnum):
     HOMING = "homing"
     STOPPING_HOME = "stopping_home"
     HOME_PAUSED = "home_paused"
+    HOME_SETTLING = "home_settling"
+    HOME_REQUIRED = "home_required"
     SAVING = "saving"
+    LOCKED = "locked"
     EXIT = "exit"
     FAULT = "fault"
+
+
+_HOME_PHASES = (Phase.STARTUP, Phase.HOMING)
 
 
 class PiperSession(RolloutController):
@@ -53,11 +60,13 @@ class PiperSession(RolloutController):
         self.robot.prepare_interaction()
         self.preview = strategy.preview
         self.report = report
-        self.phase = Phase.READY
+        self.phase = Phase.STARTUP if self.robot.config.home_on_start else Phase.READY
         self.focused = self.preview is None
         self.message = ""
+        self.lock_reason = ""
         self.recorder: PiperRecorder | None = None
         self.episode = False
+        self._start_pending = False
         self.pauses = 0
         self.started = 0.0
         self.results: Counter[str] = Counter()
@@ -112,9 +121,10 @@ class PiperSession(RolloutController):
         if not self.episode:
             return
         if self.recorder is not None:
-            self.recorder.end(outcome, self.pauses)
+            self.recorder.end(outcome, self.pauses, lock_reason=self.lock_reason)
         self.results[outcome] += 1
         self.episode = False
+        self._start_pending = False
 
     def _fault(self, reason: str) -> None:
         with self._control_lock:
@@ -150,6 +160,15 @@ class PiperSession(RolloutController):
                 name = "pause"
             if self.stopped or state in (Phase.FAULT, Phase.EXIT):
                 return False
+            if state == Phase.LOCKED:
+                if name != "stop":
+                    return False
+                self._stop_requested.set()
+                return True
+            if state == Phase.HOME_REQUIRED and name not in ("stop", "reset"):
+                return False
+            if state == Phase.HOME_SETTLING and name != "stop":
+                return False
             self.message = ""
             if name == "stop":
                 self._stop_requested.set()
@@ -161,7 +180,7 @@ class PiperSession(RolloutController):
                 name = "start" if state == Phase.READY else "end"
             if name == "toggle":
                 name = "resume" if state == Phase.PAUSED else "pause"
-            if name == "pause" and state in (Phase.RUNNING, Phase.HOMING):
+            if name == "pause" and state in (Phase.RUNNING, *_HOME_PHASES):
                 self._revoke(Phase.PAUSING if state == Phase.RUNNING else Phase.STOPPING_HOME)
             elif name == "end" and state in (Phase.RUNNING, Phase.PAUSED):
                 self._revoke(Phase.ENDING)
@@ -171,7 +190,11 @@ class PiperSession(RolloutController):
             elif (
                 (name == "start" and state == Phase.READY)
                 or (name == "resume" and state == Phase.PAUSED)
-                or (name == "reset" and state in (Phase.READY, Phase.REVIEW, Phase.PAUSED, Phase.HOME_PAUSED))
+                or (
+                    name == "reset"
+                    and state
+                    in (Phase.READY, Phase.REVIEW, Phase.PAUSED, Phase.HOME_PAUSED, Phase.HOME_REQUIRED)
+                )
             ):
                 if not self.focused and self._strategy.config.pause_on_focus_loss:
                     self.message = "Click the preview to focus"
@@ -200,10 +223,65 @@ class PiperSession(RolloutController):
                 self._segment_stop.set()
                 self.phase = target
 
+    def _prepare_home(self, phase: Phase) -> None:
+        """Move to configured joints and opening before READY. RTC and recording stay idle."""
+        self._finish("aborted")
+        if self._segment_stop.is_set():
+            return
+        self._running.set()
+        try:
+            # Idle means that the previous motion ended. The current pose may differ from home.
+            self.robot.check_idle()
+            if phase == Phase.STARTUP:
+                self._strategy.wait_for_observation(self._ctx)
+            if self._segment_stop.is_set():
+                return
+            self.robot.home(lambda: self._segment_stop.is_set() or self.failed)
+            self._transition(phase, Phase.READY)
+        except MotionCancelledError:
+            if not self._segment_stop.is_set():
+                raise
+        finally:
+            self._running.clear()
+
+    def _home_ready(self, expected: Phase) -> bool:
+        """Latch position drift. A speed excursion only requires a new stationary window."""
+        settling = expected == Phase.HOME_SETTLING
+        check = self.robot.home_readiness(settling=settling)
+        with self._control_lock:
+            if self.phase != expected or self._stop_requested.is_set() or self._global_shutdown.is_set():
+                return False
+            if check.deviation is None and check.settling is None:
+                if settling:
+                    # Never replay a Space pressed before or during the wait.
+                    self.phase = Phase.READY
+                    self.message = "Stationary. Press Space to start."
+                return True
+            self._segment_stop.set()
+            if check.deviation is not None:
+                self.phase = Phase.HOME_REQUIRED
+                self.message = f"{check.deviation}. Check the area and press R to home."
+            else:
+                self.phase = Phase.HOME_SETTLING
+                self.message = f"Waiting for 200 ms of stationary feedback. {check.settling}"
+        # A late deviation can occur after the writer began but before policy control.
+        self._finish("aborted")
+        return False
+
+    def _admit_first_control(self) -> bool:
+        # A pause while waiting for fresh RGB-D leaves the first start pending.
+        # Once admitted, a normal resume can continue away from the home pose.
+        if not self._home_ready(Phase.RUNNING):
+            return False
+        self._start_pending = False
+        return True
+
     def _run_motion(self, phase: Phase) -> None:
-        if phase == Phase.HOMING:
-            self._finish("aborted")
-        elif not self.episode:
+        if not self.episode:
+            self._start_pending = self.robot.config.home_on_start
+        if self._start_pending and not self._home_ready(phase):
+            return
+        if not self.episode:
             if self.recorder is not None:
                 self.recorder.begin()
             self.episode = True
@@ -213,24 +291,22 @@ class PiperSession(RolloutController):
             return
         self._running.set()
         try:
-            if phase == Phase.HOMING:
-                self.robot.home(lambda: self._segment_stop.is_set() or self.failed)
-                self._transition(phase, Phase.READY)
+            if self._start_pending:
+                self._strategy.before_control = self._admit_first_control
+            previous = self.robot.sample
+            self._strategy.run(self._ctx)
+            if self._segment_stop.is_set():
+                # Preserve a slot consumed during cancellation, but never an idle
+                # sample or a newer packet still in the camera queue.
+                if self.robot.sample is not previous:
+                    self._record_observation(self.robot.sample, "stopping")
             else:
-                previous = self.robot.sample
-                self._strategy.run(self._ctx)
-                if self._segment_stop.is_set():
-                    # A stop can arrive inside get_observation() or tick(). In that case
-                    # _predict exits before log.write. Persist the consumed slot once,
-                    # never an idle frame or a newer packet still in the camera queue.
-                    if self.robot.sample is not previous:
-                        self._record_observation(self.robot.sample, "stopping")
-                else:
-                    self.command("end")  # An explicit finite duration uses the same stop protocol.
+                self.command("end")  # An explicit finite duration uses the same stop protocol.
         except MotionCancelledError:
             if not self._segment_stop.is_set():
                 raise
         finally:
+            self._strategy.before_control = None
             self._running.clear()
 
     def _settle(self, phase: Phase) -> None:
@@ -248,6 +324,42 @@ class PiperSession(RolloutController):
             target = Phase.PAUSED
         self._transition(phase, target)
 
+    def _lock_motion(self, reason: str) -> None:
+        """Finish the trial and keep observation alive. No transition back to motion."""
+        with self._control_lock:
+            self._segment_stop.set()
+            self.lock_reason = self.message = reason
+            self.phase = Phase.LOCKED
+        # A home timeout may have a pending target. A pause already submitted
+        # its stop request, so request_pause() will not submit it a second time.
+        self.robot.request_pause()
+        self._ctx.policy.inference.pause()
+        self._strategy.reset_control_state()
+        self._finish("fault")
+
+    def _step(self, phase: Phase) -> None:
+        if phase in _HOME_PHASES:
+            self._prepare_home(phase)
+        elif phase == Phase.RUNNING:
+            self._run_motion(phase)
+        elif phase in (Phase.PAUSING, Phase.STOPPING_HOME, Phase.ENDING):
+            self._settle(phase)
+        elif phase == Phase.SAVING:
+            self._finish(self._result)
+            self._result = None
+            self._transition(phase, Phase.READY)
+        else:
+            self._strategy.on_idle(self._ctx)
+            if phase == Phase.LOCKED:
+                self.message = f"{self.lock_reason} | {self.robot.monitor_status()}"
+                return
+            if phase in (Phase.READY, Phase.HOME_SETTLING) and self.robot.config.home_on_start:
+                self._home_ready(phase)
+                return
+            self.robot.check_idle()
+            if phase == Phase.PAUSED:
+                self._record_observation(self.robot.sample, "paused")
+
     def _work(self) -> None:
         try:
             while not self._stop_requested.is_set() and not self._global_shutdown.is_set():
@@ -255,26 +367,17 @@ class PiperSession(RolloutController):
                     raise RuntimeError(self.failure_traceback or "RTC failed")
                 if self.recorder is not None:
                     self.recorder.check()
-                phase = self.phase
-                if phase in (Phase.RUNNING, Phase.HOMING):
-                    self._run_motion(phase)
-                elif phase in (Phase.PAUSING, Phase.STOPPING_HOME, Phase.ENDING):
-                    self._settle(phase)
-                elif phase == Phase.SAVING:
-                    self._finish(self._result)
-                    self._result = None
-                    self._transition(phase, Phase.READY)
-                else:
-                    self._strategy.on_idle(self._ctx)
-                    self.robot.check_idle()
-                    if phase == Phase.PAUSED:
-                        self._record_observation(self.robot.sample, "paused")
+                try:
+                    self._step(self.phase)
+                except MotionLockedError as exc:
+                    self._lock_motion(str(exc))
         except Exception:
             self._fault(traceback.format_exc())
         finally:
             try:
                 self._segment_stop.set()
-                self.robot.confirm_pause()
+                if not self.lock_reason:
+                    self.robot.confirm_pause()
             except Exception:
                 self._fault(traceback.format_exc())
             try:
@@ -283,14 +386,30 @@ class PiperSession(RolloutController):
                 self._fault(traceback.format_exc())
             self._stopped.set()
 
+    def _prepare_startup(self) -> None:
+        if self.phase != Phase.STARTUP:
+            return
+        if self.preview is not None:
+            # Drain pending focus, pause and quit events after recorder setup.
+            self.preview.refresh(self)
+        with self._control_lock:
+            if self.phase != Phase.STARTUP:
+                return
+            if not self.focused and self._strategy.config.pause_on_focus_loss:
+                self.phase = Phase.HOME_PAUSED
+                self.message = "Startup home paused. Focus the preview and press R to home."
+                return
+            self._segment_stop.clear()
+
     def serve(self) -> None:
         if self.stopped:
             raise RuntimeError("PiPER session already finished")
         self._open_writer()
         worker = Thread(target=self._work, name="piper-control")
-        worker.start()
         reported = None
         try:
+            self._prepare_startup()
+            worker.start()
             while not self._stopped.wait(0.005):
                 if self._global_shutdown.is_set():
                     self.stop()
@@ -300,12 +419,15 @@ class PiperSession(RolloutController):
                     self.preview.refresh(self)
                 elif self.report and self.phase != reported:
                     reported = self.phase
-                    self.report(f"P02 {reported.value}")
+                    self.report(f"P02 {reported.value} {self.message}".rstrip())
         except Exception:
             self._fault(traceback.format_exc())
         finally:
             self.stop()
-            worker.join()
+            if worker.ident is not None:
+                worker.join()
+            else:
+                self._stopped.set()
             if self.recorder is not None:
                 try:
                     self.recorder.close()

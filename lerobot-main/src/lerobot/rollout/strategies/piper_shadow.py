@@ -214,6 +214,7 @@ class PiperShadowStrategy(RolloutStrategy):
                 shutdown.parent if isinstance(shutdown, LinkedEvent) else shutdown,
                 robot.workspace.geometry,
                 execution=self.execution,
+                home_on_start=self.execution and robot.config.home_on_start,
             )
         self.events = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
         policy.inference_events = self.events
@@ -244,10 +245,15 @@ class PiperShadowStrategy(RolloutStrategy):
         engine.reset()
         engine.pause()
         torch.cuda.reset_peak_memory_stats()
+        if self.execution and robot.config.home_on_start:
+            logger.warning(
+                "P02 will home before /start: joints %s deg, gripper %g mm, speed %d%%",
+                robot.config.home_joint_deg,
+                robot.config.home_gripper_width_mm,
+                robot.config.home_speed_percent,
+            )
         logger.info(
-            "P02 ready, %s. Logs in %s",
-            "start permits motion" if self.execution else "TX disabled",
-            robot.root,
+            "P02 warmup complete, %s. Logs in %s", "live" if self.execution else "TX disabled", robot.root
         )
 
     def bind_interactive_commands(self, dispatch: Callable[[str], None]) -> None:

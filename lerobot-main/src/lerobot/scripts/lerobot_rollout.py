@@ -266,7 +266,7 @@ def rollout(cfg: RolloutConfig):
     try:
         strategy.setup(ctx)
         if cfg.interactive:
-            logger.info("Rollout setup complete — starting interactive session (robot idle until /start)")
+            logger.info("Starting interactive session")
             session = InteractiveSession(strategy, ctx)
             session.run()
         else:

@@ -264,13 +264,14 @@ class PiperRecorder:
         )
         self.count += 1
 
-    def end(self, outcome: str, pauses: int) -> None:
+    def end(self, outcome: str, pauses: int, *, lock_reason: str = "") -> None:
         if not self.active or outcome not in {"success", "failure", "aborted", "fault"}:
             raise ValueError("invalid PiPER episode outcome")
         self._post(
             "end",
             {
                 "outcome": outcome,
+                **({"motion_lock_reason": lock_reason} if lock_reason else {}),
                 "pause_count": pauses,
                 "frame_count": self.count,
                 "dropped_images": self.dropped,

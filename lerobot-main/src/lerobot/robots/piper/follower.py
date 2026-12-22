@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import NoReturn
 
 import numpy as np
 
@@ -17,14 +18,32 @@ from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES
 from ..config import RobotConfig
 from .control_bus import ControlBus
 from .observer import PiperObserver, PiperObserverConfig
+from .stream import Cycle
 
 KEYS = ACTION_NAMES[ACTION_JOINT]
 _JOINT_IDS = (0x155, 0x156, 0x157)
 _ENCODER_LOCK = threading.Lock()
+_HOME_TOLERANCE = math.radians(1.0)
+_HOME_WIDTH_TOLERANCE = 0.001
+_STILL_SPEED = 0.03
+_TRACKING_TOLERANCE = math.radians(0.1)
+_STABLE_NS = 200_000_000
 
 
 class MotionCancelledError(PermissionError):
     """A user revoked permission before any part of a target was sent."""
+
+
+class MotionLockedError(RuntimeError):
+    """Control cannot restart in this session, but healthy feedback can still be displayed."""
+
+
+@dataclass(frozen=True)
+class HomeReadiness:
+    """Position errors require R. Unsettled feedback only blocks a new start."""
+
+    deviation: str | None = None
+    settling: str | None = None
 
 
 @RobotConfig.register_subclass("piper_follower")
@@ -33,6 +52,7 @@ class PiperFollowerConfig(PiperObserverConfig):
     allow_motion: bool = False
     speed_percent: int = 10
     gripper_effort: int | None = None  # SDK units of 0.001 N m. None omits gripper TX.
+    home_on_start: bool = False
     home_joint_deg: list[float] | None = None
     home_gripper_width_mm: float | None = None
     home_speed_percent: int = 10
@@ -47,6 +67,8 @@ class PiperFollowerConfig(PiperObserverConfig):
             raise ValueError("gripper_effort must be in [0, 5000] SDK units")
         if type(self.home_speed_percent) is not int or not 1 <= self.home_speed_percent <= 100:
             raise ValueError("home_speed_percent must be an integer in [1, 100]")
+        if type(self.home_on_start) is not bool or (self.home_on_start and self.home_joint_deg is None):
+            raise ValueError("home_on_start must be a boolean and requires a configured home when enabled")
         if (self.home_joint_deg is not None or self.home_gripper_width_mm is not None) and (
             self.home_joint_deg is None
             or len(self.home_joint_deg) != 6
@@ -122,8 +144,32 @@ class PiperFollower(PiperObserver):
         self._motion_pending = False
         self._pause_ns = 0
         self._homing = False
+        self._home_confirmed = False
         self._configured_once = False
         self._stop_frames: list[tuple[int, bytes]] = []
+        self._joint_goal: np.ndarray | None = None
+        self._goal_tolerance = _TRACKING_TOLERANCE
+
+    def _lock_motion(self, reason: str) -> NoReturn:
+        self._failed = True
+        raise MotionLockedError(reason)
+
+    def monitor_status(self) -> str:
+        """Read-only diagnostics. A small tracking error never authorizes another segment."""
+        status, enabled = self.bus.status()
+        sample = self.bus.snapshot()[-1]
+        mode = "CAN MOVE J" if status[2] == 1 else f"CAN mode {status[2]}"
+        if status[0] == 0:
+            mode = "standby"
+        drive = "enabled" if enabled else "not all enabled"
+        arrival = "not at target" if status[4] else "at target"
+        parts = [mode, drive, arrival]
+        if self._joint_goal is not None and not sample.reason and sample.q is not None:
+            error = float(np.max(np.abs(sample.q - self._joint_goal)))
+            within = "within" if error <= self._goal_tolerance else "outside"
+            limit = math.degrees(self._goal_tolerance)
+            parts.append(f"max error {math.degrees(error):.3f} deg ({within} {limit:g} deg)")
+        return " | ".join(parts)
 
     def _open_bus(self, offset: int) -> ControlBus:
         self.config.require_motion()
@@ -139,8 +185,10 @@ class PiperFollower(PiperObserver):
             raise MotionCancelledError("P02 motion revoked")
 
     def configure(self) -> None:
-        """Called only on deliberate start, after policy warmup. Confirm fresh drive replies."""
+        """Configure a permitted home or policy segment after warmup. Confirm fresh drive replies."""
         self._check()
+        if self.config.home_on_start and not (self._homing or self._home_confirmed):
+            raise PermissionError("P02 startup home has not been confirmed")
         self.bus.check_link()
         latest = self.bus.snapshot()[-1]
         if latest.reason:
@@ -175,7 +223,7 @@ class PiperFollower(PiperObserver):
                 self._configured_once = True
                 return
             time.sleep(0.005)
-        raise TimeoutError("P02 did not confirm all six drives enabled and CAN MOVE J")
+        self._lock_motion("P02 did not confirm all six drives enabled and CAN MOVE J")
 
     def _control(self, key: int, encode: Callable) -> None:
         (frame,) = _encode((key,), encode)
@@ -243,6 +291,9 @@ class PiperFollower(PiperObserver):
         row["submitted_ids"] = []
         self._send_targets(frames, row)
         row.update(sent_action=applied, sent_ns=time.monotonic_ns())
+        if joints is not None:
+            self._joint_goal = np.array([applied[k] for k in KEYS[:6]])
+            self._goal_tolerance = _TRACKING_TOLERANCE
         return applied
 
     def _send_targets(self, frames: list[tuple[int, bytes]], row: dict) -> None:
@@ -264,8 +315,12 @@ class PiperFollower(PiperObserver):
     def _write_target(self, key: int, data: bytes, row: dict) -> None:
         status, enabled = self.bus.status()
         row["controller_status"] = status.hex()
-        if not enabled or status[0] != 1 or status[2] != 1:
-            raise RuntimeError("P02 lost enable or CAN MOVE J")
+        if not enabled:
+            raise RuntimeError("P02 lost enable at dispatch")
+        if status[0] != 1 or status[2] != 1:
+            if row.get("submitted_ids"):
+                raise RuntimeError("P02 lost CAN MOVE J during a partial target")
+            self._lock_motion("P02 lost CAN MOVE J before target dispatch")
         self._check()
         now = time.monotonic_ns()
         if now >= row["deadline_ns"]:
@@ -277,6 +332,9 @@ class PiperFollower(PiperObserver):
 
     def prepare_interaction(self) -> None:
         """Pre-encode V3 stop requests without sending or enabling anything."""
+        self._home_confirmed = False
+        if self.config.home_on_start:
+            self.config.require_motion()
 
         def stop(sdk) -> None:
             sdk.MotionCtrl_1(track_ctrl=1)  # Pause the plan.
@@ -285,7 +343,7 @@ class PiperFollower(PiperObserver):
         self._stop_frames = _encode((0x150, 0x150), stop)
         if [data for _, data in self._stop_frames] != [bytes([0, i]) + bytes(6) for i in (1, 6)]:
             raise RuntimeError("unexpected PiPER SDK track control encoding")
-        if self.config.home_joint_deg is not None:
+        if self.config.home_on_start or self.config.home_joint_deg is not None:
             self._home_target()
 
     def request_pause(self) -> None:
@@ -302,14 +360,78 @@ class PiperFollower(PiperObserver):
 
     def _check_idle_status(self, status: bytes, enabled: bool) -> None:
         if self._configured_once and (not enabled or status[0] != 1 or status[2] != 1):
-            raise RuntimeError("lost P02 enable or control mode between segments")
+            self._lock_motion("lost P02 enable or control mode between segments")
         if status[4] != 0:
-            raise RuntimeError("P02 still reports motion before a new segment")
+            self._lock_motion("P02 arrival not confirmed before a new segment")
 
     def check_idle(self) -> None:
         """Losing a drive while paused is a fault. Never silently re-enable on resume."""
-        if self._configured_once:
+        if self.config.allow_motion and self._stop_frames:
             self._check_idle_status(*self.bus.status())
+
+    @staticmethod
+    def stationary_window(samples: list[Cycle], since_ns: int = 0) -> tuple[np.ndarray | None, str]:
+        """Inspect the newest contiguous 200 ms, entirely after this request."""
+        recent: list[Cycle] = []
+        for cycle in reversed(samples):
+            if cycle.ns < since_ns:
+                break
+            recent.append(cycle)
+            if recent[0].ns - cycle.ns >= _STABLE_NS:
+                break
+        if len(recent) < 2 or recent[0].ns - recent[-1].ns < _STABLE_NS:
+            return None, "less than 200 ms of new feedback"
+        gaps = np.diff([s.ns for s in reversed(recent)])
+        if np.min(gaps) <= 0 or np.max(gaps) > 50_000_000:
+            return (
+                None,
+                f"feedback intervals {gaps.min() / 1e6:.2f} to {gaps.max() / 1e6:.2f} ms",
+            )
+        if any(s.reason or s.q is None or s.dq is None for s in recent):
+            return None, "incomplete feedback"
+        angles = np.rad2deg([s.q for s in recent])
+        speeds = np.abs([s.dq for s in recent])
+        if not np.isfinite(angles).all() or not np.isfinite(speeds).all():
+            return None, "nonfinite feedback"
+        peak = speeds.max(axis=0)
+        span = np.ptp(angles, axis=0)
+        if peak.max() > _STILL_SPEED:
+            return None, f"J{peak.argmax() + 1} speed {peak.max():.3f} rad/s exceeds 0.030"
+        if span.max() > math.degrees(_TRACKING_TOLERANCE):
+            return None, f"J{span.argmax() + 1} span {span.max():.3f} deg exceeds 0.100"
+        return angles[0], ""
+
+    def home_readiness(self, *, settling: bool) -> HomeReadiness:
+        """Check an already completed home while waiting for a new trial. Never command motion."""
+        self.check_idle()
+        if not self._home_confirmed:
+            return HomeReadiness(deviation="Home has not been confirmed")
+        angles, width = self._home_target()
+        samples = self.bus.snapshot()
+        actual = samples[-1]
+        if (
+            actual.reason
+            or actual.q is None
+            or actual.dq is None
+            or not np.isfinite(actual.q).all()
+            or not np.isfinite(actual.dq).all()
+            or not math.isfinite(actual.width)
+        ):
+            raise RuntimeError("invalid P02 feedback while checking the home pose")
+        errors = np.abs(actual.q - angles)
+        joint = int(np.argmax(errors))
+        if errors[joint] > _HOME_TOLERANCE:
+            return HomeReadiness(deviation=f"J{joint + 1} is {math.degrees(errors[joint]):.3f} deg from home")
+        if abs(actual.width - width) > _HOME_WIDTH_TOLERANCE:
+            return HomeReadiness(deviation=f"Gripper is {abs(actual.width - width) * 1000:.2f} mm from home")
+        if settling:
+            pose, reason = self.stationary_window(samples)
+            if pose is None:
+                return HomeReadiness(settling=reason)
+        elif np.max(np.abs(actual.dq)) > _STILL_SPEED:
+            axis = int(np.argmax(np.abs(actual.dq)))
+            return HomeReadiness(settling=f"J{axis + 1} speed {abs(actual.dq[axis]):.3f} rad/s")
+        return HomeReadiness()
 
     def confirm_pause(self, on_wait: Callable[[], None] | None = None) -> None:
         """Finish a revoked segment. Submission alone cannot establish standstill."""
@@ -331,25 +453,42 @@ class PiperFollower(PiperObserver):
         start = time.monotonic_ns()
         first = None
         last = start
+        arrival_since = None
+        standby_seen = False
+        stopping = angles is None
         while time.monotonic_ns() - start < timeout * 1e9:
-            if angles is not None:
+            if not stopping:
                 self._check()
             if on_wait is not None:
                 on_wait()
             status, enabled = self.bus.status()
             actual = self.bus.snapshot()[-1]
-            if actual.reason or not enabled or status[0] != 1 or status[2] != 1:
-                raise RuntimeError("lost P02 feedback, enable or CAN MOVE J")
+            if actual.reason or not enabled:
+                raise RuntimeError("lost P02 feedback or enable")
+            if stopping and status[0] == 0:
+                # Standby can precede the end of motion. Keep observing, but never
+                # let a later mode change silently restore control in this session.
+                standby_seen = True
+            elif status[0] != 1 or status[2] != 1:
+                self._lock_motion(
+                    "P02 lost CAN MOVE J during stop" if stopping else "P02 lost CAN MOVE J during home"
+                )
+            if status[4] != 0:
+                arrival_since = None
             if actual.ns > last:
+                # A pause may interrupt a move far from its target. Only home
+                # requires convergence to a specific commanded joint position.
+                if status[4] == 0 and arrival_since is None:
+                    arrival_since = actual.ns
                 if (
-                    status[4] != 0
-                    or actual.dq is None
+                    actual.dq is None
+                    or actual.q is None
                     or not np.isfinite(actual.dq).all()
                     or not np.isfinite(actual.q).all()
                     or not math.isfinite(actual.width)
-                    or np.max(np.abs(actual.dq)) > 0.03
-                    or (angles is not None and np.max(np.abs(actual.q - angles)) > math.radians(1))
-                    or (width is not None and abs(actual.width - width) > 0.001)
+                    or np.max(np.abs(actual.dq)) > _STILL_SPEED
+                    or (angles is not None and np.max(np.abs(actual.q - angles)) > _HOME_TOLERANCE)
+                    or (width is not None and abs(actual.width - width) > _HOME_WIDTH_TOLERANCE)
                 ):
                     first = None
                 elif (
@@ -359,11 +498,18 @@ class PiperFollower(PiperObserver):
                     or abs(actual.width - first.width) > 0.0005
                 ):
                     first = actual
-                elif actual.ns - first.ns >= 200_000_000:
-                    return
+                elif actual.ns - first.ns >= _STABLE_NS:
+                    if standby_seen:
+                        self._lock_motion("P02 entered standby during stop")
+                    if arrival_since is not None and actual.ns - arrival_since >= _STABLE_NS:
+                        return
                 last = actual.ns
             time.sleep(0.005)
-        raise TimeoutError("P02 stop or target arrival was not confirmed")
+        if standby_seen:
+            self._lock_motion("P02 entered standby, stop unconfirmed")
+        if stopping:
+            self._lock_motion(f"P02 stop or controller arrival unconfirmed after {timeout:g} s")
+        self._lock_motion("P02 home position or opening unconfirmed")
 
     def _home_target(self) -> tuple[np.ndarray, float]:
         cfg = self.config
@@ -376,7 +522,7 @@ class PiperFollower(PiperObserver):
         return np.asarray(limited[:6]), limited[6]
 
     def home(self, cancelled: Callable[[], bool]) -> None:
-        """An explicit R command, outside the policy queue. Verify the arm before moving the gripper."""
+        """Startup and R share one move outside RTC. Verify the arm before moving the gripper."""
         angles, width = self._home_target()
         if self._motion_pending or self._active:
             raise RuntimeError("cannot home with a pending motion")
@@ -388,6 +534,7 @@ class PiperFollower(PiperObserver):
                 round(width * 1e6), self.config.gripper_effort, gripper_code=1, set_zero=0
             ),
         )
+        self._home_confirmed = False
         self._homing = True
         try:
             with self.control(cancelled):
@@ -397,14 +544,19 @@ class PiperFollower(PiperObserver):
                     self._send_targets(
                         group, {"submitted_ids": [], "deadline_ns": time.monotonic_ns() + 100_000_000}
                     )
+                    if opening is None:
+                        self._joint_goal = angles
+                        self._goal_tolerance = _HOME_TOLERANCE
                     self._wait_still(timeout=15.0, angles=angles, width=opening)
                 with self._tx_lock:
                     self._check()
                     self._motion_pending = False
+                    self._home_confirmed = True
         finally:
             self._homing = False
 
     def disconnect(self) -> None:
+        self._home_confirmed = False
         self._active = False
         self._cancel = None
         super().disconnect()

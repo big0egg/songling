@@ -56,7 +56,7 @@ def test_episodes(tmp_path):
         with pytest.raises(ValueError, match="duplicate"):
             rec.capture(partial, "running")
         rec.capture(sample(7, sent=False), "running")
-        rec.end("fault", 0)
+        rec.end("fault", 0, lock_reason="P02 entered standby during stop")
     finally:
         rec.close()
     root = base / "episode_000001"
@@ -67,6 +67,7 @@ def test_episodes(tmp_path):
         "depth",
     }
     info = json.loads((root / "metadata.json").read_text())
+    assert "motion_lock_reason" not in info
     assert (
         info["outcome"],
         info["pause_count"],
@@ -97,7 +98,9 @@ def test_episodes(tmp_path):
     )
     assert depth.dtype == np.uint16
     root = base / "episode_000002"
-    assert json.loads((root / "metadata.json").read_text())["missing_slots"] == 1
+    info = json.loads((root / "metadata.json").read_text())
+    assert info["missing_slots"] == 1
+    assert info["motion_lock_reason"] == "P02 entered standby during stop"
     rows = pq.read_table(root / "frames.parquet").to_pylist()
     assert all(r["action"] is None for r in rows)
     assert not rows[0]["image_valid"] and rows[1]["frame_index"] == 1

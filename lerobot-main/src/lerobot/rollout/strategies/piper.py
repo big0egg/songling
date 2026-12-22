@@ -43,14 +43,11 @@ class PiperStrategy(PiperShadowStrategy):
 
     execution = True
     on_preflight: Callable[[], None] | None = None
+    before_control: Callable[[], bool] | None = None
 
-    def run(self, ctx: RolloutContext) -> None:
+    def wait_for_observation(self, ctx: RolloutContext) -> None:
+        """Require a new camera and arm sample after warmup or operator input."""
         robot = ctx.hardware.robot_wrapper.inner
-        engine = self._require_engine()
-        if not isinstance(robot, PiperFollower) or not isinstance(engine, PiperRTCInferenceEngine):
-            raise TypeError("expected P02 follower and PiPER RTC engine")
-        # Warmup and user confirmation may predate a scene change. Check a new
-        # observation before EnableArm / MOVE J, then start RTC on its own slot.
         start = time.monotonic_ns()
         while True:
             if ctx.runtime.shutdown_event.is_set():
@@ -71,10 +68,25 @@ class PiperStrategy(PiperShadowStrategy):
                 and sample.vectors is not None
                 and start <= depth_ns <= now < depth_ns + PERIOD
             ):
-                break
+                return
+
+    def run(self, ctx: RolloutContext) -> None:
+        robot = ctx.hardware.robot_wrapper.inner
+        engine = self._require_engine()
+        if not isinstance(robot, PiperFollower) or not isinstance(engine, PiperRTCInferenceEngine):
+            raise TypeError("expected P02 follower and PiPER RTC engine")
+        self.wait_for_observation(ctx)
         if ctx.runtime.shutdown_event.is_set():
             return
-        # No motor traffic during connect, warmup, idle, reset or teardown.
+        # Opening the writer and obtaining fresh RGB-D may have taken time after Space.
+        if self.before_control is not None and not self.before_control():
+            return
+        self._run_policy(ctx)
+
+    def _run_policy(self, ctx: RolloutContext) -> None:
+        robot = ctx.hardware.robot_wrapper.inner
+        engine = self._require_engine()
+        # Never reuse a pre-home observation for the first RTC step.
         with robot.control(lambda: ctx.runtime.shutdown_event.is_set() or engine.failed):
             super().run(ctx)
 

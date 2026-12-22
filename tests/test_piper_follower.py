@@ -26,6 +26,7 @@ from lerobot.robots.piper import (
     PiperSDKLimits,
 )
 from lerobot.robots.piper.control_bus import ControlBus
+from lerobot.robots.piper.stream import Cycle
 from lerobot.rollout import RolloutConfig, build_rollout_context, create_strategy
 from lerobot.rollout.configs import PiperShadowStrategyConfig, PiperStrategyConfig
 from lerobot.rollout.strategies.piper import PiperStrategy, validate_execution
@@ -356,6 +357,9 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
         return cfg
 
     cfg = parse()
+    assert cfg.robot.home_on_start is True
+    assert cfg.robot.home_joint_deg == [-0.3, 0, -0.6, -3.8, 12.6, 0]
+    assert cfg.robot.home_gripper_width_mm == 5
     with pytest.raises(FileNotFoundError):
         build_rollout_context(cfg, Event())
     (folder / "evaluation.json").write_text(
@@ -366,6 +370,17 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
         attach(robot)
         robot.root.mkdir(parents=True)
         robot.workspace.target_pose = lambda q: q
+
+        def feedback() -> list[Cycle]:
+            packets = dict(robot.bus.packets)
+            q = np.zeros(6)
+            if 0x157 in packets:
+                payload = b"".join(packets[i] for i in (0x155, 0x156, 0x157))
+                q = np.deg2rad(np.asarray(struct.unpack(">6i", payload)) / 1000)
+            width = int.from_bytes(packets.get(0x159, b"")[:4], "big") / 1e6
+            return [Cycle(time.monotonic_ns(), False, q, width, dq=np.zeros(6))]
+
+        robot.bus.snapshot = feedback
 
     def observe(robot):
         time.sleep(0.1)
@@ -389,6 +404,21 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
     try:
         strategy.setup(ctx)
         assert not robot.bus.packets
+        robot.prepare_interaction()
+        robot.home(lambda: False)
+        home = robot.bus.packets
+        assert [k for k, _ in home] == [0x151, 0x155, 0x156, 0x157, 0x159]
+        assert home[0][1][2] == 10
+        assert struct.unpack(">6i", b"".join(data for _, data in home[1:4])) == (
+            -300,
+            0,
+            -600,
+            -3800,
+            12600,
+            0,
+        )
+        assert int.from_bytes(home[-1][1][:4], "big") == 5000
+        home_count = len(home)
         strategy.run(ctx)
         packets = len(robot.bus.packets)
     finally:
@@ -401,7 +431,7 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
     sent = [r for r in rows if "sent_action" in r]
     assert (
         len(sent) >= 8
-        and 4 * len(sent) + 1 == packets
+        and 4 * len(sent) + 1 + home_count == packets
         and rows[0]["status"] == "waiting"
     )
     for r in sent:
