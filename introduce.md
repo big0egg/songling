@@ -1,11 +1,26 @@
 # PiPER × FlowDP3 使用说明
 
+首次使用先按 [README.md](README.md) 安装并验收对应环境。日常按数据流向操作，已有示教的训练机可以直接从[第 2 节](#training)开始。
+
+| 阶段 | 在哪台机器运行 | 操作要点 |
+|---|---|---|
+| [1. 录制与回读](#v03) | NVIDIA 笔记本 · Conda `lerobot-cuda` | 传输 `data/runs/<任务目录>/`，也可先导出再传输 |
+| [2. 导出与训练](#training) | AMD 训练机 · uv `.venv-rocm` | 把同一次训练的 `run.json` 和完整 `best_ema/` 传回笔记本 |
+| [3. 推理](#inference) | NVIDIA 笔记本 · Conda `lerobot-cuda` | 先做只预测预览，真机执行另行授权 |
+
+两台机器使用同一版代码。下文的相对路径都以各自的仓库根目录为准。
+
 <a id="v03"></a>
 <a id="passive"></a>
 
 ## 1. 数据集录制
 
-在 `/home/mecx/songling` 运行。P01 由人示教，P02 跟随执行。电脑通过 `can0` 硬件静默监听，只接收数据。录制程序不会自动启停接口。
+在 [NVIDIA 笔记本](README.md#cuda)上激活采集环境。P01 由人示教，P02 跟随执行。电脑通过 `can0` 硬件静默监听，只接收数据。录制程序不会自动启停接口。
+
+```bash
+cd /home/mecx/songling
+conda activate lerobot-cuda
+```
 
 ### 录制前检查并开启 can0
 
@@ -72,10 +87,15 @@ sudo ip link set dev can0 down
 
 ### 回读与导出
 
-第一条命令回读任务 0 下已结束的轨迹，检查 `observations`、`sources` 和拒绝原因。第二条命令只选择成功的正式示教，导出到 `data/datasets/task_000_pick_place/`。同一批必须使用相同任务和标定版本。程序不会覆盖已有数据集，重新导出时可在 `--export` 后指定新目录。
+先回读任务 0 下已结束的轨迹，检查 `observations`、`sources` 和拒绝原因。回读完成后即可把整个 `data/runs/task_000_pick_place/` 复制到[训练机](#transfer)。
 
 ```bash
 python -m lerobot.scripts.piper_replay --task_id 0
+```
+
+**可选，先在笔记本导出。** 如果选择这条路径，运行下面的命令，只传输完整的 `data/datasets/task_000_pick_place/`。同一批示教只需导出一次，训练机可跳过导出。
+
+```bash
 python -m lerobot.scripts.piper_replay --task_id 0 --export
 ```
 
@@ -87,9 +107,69 @@ python -m lerobot.scripts.piper_replay --episodes data/runs/task_000_pick_place/
 
 每个采样区间取第一组有效 P01 目标。主臂停发时仍保存观测，默认在缺失处切分训练轨迹。两臂开度在 [−1.00, 0] mm 内归零，保留原始值。两种动作共用同一组目标和修正后的目标开度。
 
+<a id="training"></a>
+
 ## 2. 训练
 
-**离线训练入口为 [scripts/train_flowdp3.py](scripts/train_flowdp3.py)。** 在训练机仓库根目录操作。两个动作空间使用同一份导出数据，各自训练和保存。
+在 **AMD 训练机** 上完成数据准备、训练和评估。首次使用或找不到 `.venv-rocm/bin/activate` 时，先按 [README 的 ROCm 安装与验收步骤](README.md#rocm)创建环境。下列命令都在同一个独立训练终端中执行。
+
+### 训练机准备与数据导出
+
+在新终端中，若 Conda 已自动激活，先用 `conda deactivate` 退出。清除 ROS 等环境注入的路径，再激活项目内的 Python 3.12 环境。若刚在当前终端做完 [ROCm 验收](README.md#check-rocm)，只需执行最后两行 `export`。训练和评估沿用 PyTorch 的设备名 `--device cuda`。
+
+```bash
+cd /home/bigegg/songling
+unset PYTHONPATH LD_LIBRARY_PATH
+source .venv-rocm/bin/activate
+export HF_HOME="$PWD/outputs/hf-cache" HF_HUB_OFFLINE=1
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+```
+
+<a id="transfer"></a>
+
+#### 从采集机复制数据
+
+以任务 0 为例，按手上的数据选一行。复制完整的 `task_000_pick_place/` 文件夹，保留内部结构。其他任务按[任务表](#按任务录制)替换文件夹名和任务编号。
+
+| 任务文件夹内有什么 | 训练机上复制完成后的路径 | 接下来做什么 |
+|---|---|---|
+| 原始录制，包含 `episode_000001/metadata.json` 等 | `/home/bigegg/songling/data/runs/task_000_pick_place/` | 执行下方导出命令 |
+| 已导出的 LeRobot v3 数据集，包含 `meta/piper.json` 和 `data/` | `/home/bigegg/songling/data/datasets/task_000_pick_place/` | [直接训练](#first-train) |
+
+在训练机上可用 `mkdir -p data/runs data/datasets` 创建上级目录。导出程序会自行创建目标任务目录，目标已存在时会拒绝覆盖。
+
+#### 仅原始录制需要导出
+
+默认从 `data/runs/task_000_pick_place/` 选择成功的正式示教。每次导出的任务和标定版本须一致。离线导出会回放 CAN 日志、核验标定、深度图和点云，在缺失动作处切分片段，生成 `action_joint` 和 `action_ee` 两列标签。原始录制保留不变。
+
+```bash
+python -m lerobot.scripts.piper_replay --task_id 0 --export
+```
+
+成功后应有 `data/datasets/task_000_pick_place/meta/piper.json`。J7 和 E10 共用这份 `v1_observed` 数据集。注意录制与导出脚本使用 `--task_id`，训练脚本使用 `--task-id`。
+
+- **已有其他存放路径**　`--root` 指原始任务文件夹的上一级。只有数据直接放在 `data/task_000_pick_place/` 时才加 `--root data`。
+- **追加示教后重新导出**　将上面命令中的 `--export` 改为 `--export data/datasets_v2/task_000_pick_place`，训练时加 `--datasets-root data/datasets_v2`。这样可保留旧数据集和对应的训练记录。
+
+<a id="first-train"></a>
+
+### 首次短训练与推理权重
+
+[训练入口](scripts/train_flowdp3.py)默认用 `episode_000002` 做验证，其余示教用于训练。请确保导出数据中至少有两条成功示教，且在默认 10 Hz 配置下，训练和验证两侧各有至少一个连续 16 帧的窗口。若默认验证轨迹缺失或太短，可加 `--val-recordings episode_000005` 指定实际可用的示教编号，多个编号用空格分隔。
+
+下面用 [D 组点云编码器](#四组点云消融)和 J7 关节动作训练 20 步，只记录本地指标。输出路径与[第 3 节](#inference)的推理配置一致。该短测用于检查训练和权重加载流程，真机执行前仍需验证策略表现和现场安全条件。
+
+```bash
+python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joint \
+  --device cuda --steps 20 --batch-size 80 --seed 42 --wandb-mode disabled \
+  --output outputs/pick_place-D-J7-single
+```
+
+完成后，检查 `outputs/pick_place-D-J7-single/` 下的 `run.json`、`best_ema/` 和 `latest.pt`。重复短测时请换用新的 `--output` 目录。正式训练按实验计划设置步数和批大小。
+
+### 动作空间与训练窗口
+
+两个动作空间分别训练、保存权重。下表中的标签来自同一次导出。
 
 | 策略 | 训练标签 | 每步预测内容 |
 |---|---|---|
@@ -100,62 +180,13 @@ python -m lerobot.scripts.piper_replay --episodes data/runs/task_000_pick_place/
 
 每个任务按完整示教轨迹划分训练集、验证集。同一条示教切出的片段放在同一侧。只输入时刻 `t` 的 `observation.state` 和该帧点云，监督动作从 `t` 到 `t+15`。状态窗口为 `[B,1,23]`，点云为 `[B,1,N,C]`，合并后观测特征为 128 维。评估取预测和标签的前 8 步，首步均为 `t`。每组只选对应的动作列，归一化统计只用训练集计算。点云保持米制。
 
-### 训练机准备与数据导出
-
-本机已在项目内建立独立的 Python 3.12 环境。先从仓库根目录激活并核验后端。ROCm 构建在 PyTorch 中使用 `cuda` 设备名。
-
-```bash
-source .venv-rocm/bin/activate
-# 如果当前终端已加载其他 Python 版本的 ROS 环境，在独立训练终端执行
-unset PYTHONPATH LD_LIBRARY_PATH
-export HF_HOME="$PWD/outputs/hf-cache" HF_HUB_OFFLINE=1
-export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
-python scripts/check_backend.py --backend rocm
-```
-
-**同一批示教只需导出一次，J7 和 E10 共用导出结果。** 下面的命令从 `data/task_000_pick_place/` 读取任务 0 的成功示教，转换为训练入口使用的 LeRobot v3 数据集，保存在 `data/datasets/task_000_pick_place/`。这里的 `--root data` 指原始任务目录的上一级。若使用本项目默认的 `data/runs/task_000_pick_place/` 目录，请省略 `--root data`。
-
-导出时会回放 CAN 日志，核验标定、深度图和点云，生成 `action_joint` 和 `action_ee` 两列动作标签，并在缺失动作处切分连续片段。默认版本为 `v1_observed`。原始录制保持不变。若本批数据已有 `data/datasets/task_000_pick_place/meta/piper.json`，直接跳到训练，重复导出到已有目录会报错。
-
-```bash
-python -m lerobot.scripts.piper_replay --task_id 0 --root data --export
-```
-
-追加示教后，使用新的导出目录，例如 `--export data/datasets_v2/task_000_pick_place`，训练时传 `--datasets-root data/datasets_v2`。默认留出 `episode_000002`，可用 `--val-recordings episode_000002 episode_000005` 显式选择。每侧至少需要一个连续 16 帧窗口。当前两条示教导出 755 帧，7 个片段，训练和验证分别有 436、264 个完整窗口。
-
-### 四组点云消融
-
-四组共用同一份 `v1_observed` 导出，同一动作空间下使用相同的示教划分、窗口采样、状态网络和 U-Net 初始权重。点云编码器单独初始化，种子记在 `run.json` 的 `encoder_seed`。单组训练默认 D。
-
-| 组别 | 每帧点云 | 编码器 | 编码器参数量 |
-|---|---|---|---:|
-| A | 基座 XYZ，3 维 | PointNet++ SSG v2 | 164,416 |
-| B | 相对 TCP 位移及距离，4 维 | PointNet++ SSG v2 | 164,480 |
-| C | 基座 XYZ，3 维 | 自研关系编码器，内部计算到基座原点的距离 | 198,450 |
-| D | 相对 TCP 位移及距离，4 维 | 自研末端关系编码器 | 198,450 |
-
-A/C 读取 `observation.point_cloud`。B/D 使用 `observation.pointcloud_distance`，训练前按相同点序核对前三维等于 XYZ 减去同帧未归一化的 `state[12:15]`，第四维等于位移模长。普通编码器在第二层后拼接中心坐标与局部特征，经过 259→256 的全局 MLP，再做最大池化。**单帧版本只接受 `n_obs_steps=1`。** 原有双帧模型的 U-Net 条件层输入宽度从 384 改为 256，四组旧权重和断点都需要重新训练。可直接复用已有的示教和导出的数据集，训练脚本会重算统计量。
-
-以下示例在一张显卡上串行训练 A、B、C，每组 20 次更新，只记录本地指标。要同时重跑基线，两个命令都使用 `--groups A B C D`。E10 改用 `--action-key action_ee` 和 `E10` 目录。
-
-```bash
-python scripts/train_ablation.py --task-id 0 --groups A B C \
-  --action-key action_joint --device cuda --batch-size 80 --steps 20 --seed 42 --wandb-mode disabled
-python scripts/summarize_ablation.py outputs/ablation/pick_place/J7 --groups A B C --seed 42
-```
-
-- 输出按 `<输出根目录>/<任务名>/<J7或E10>/<组别>/seed_<种子>/` 隔离。默认根目录为 `outputs/ablation`。重复训练时指定新的 `--output`，已有目录不会被覆盖。
-- 原训练命令追加 `--resume` 可跳过已完成的组、恢复已有断点、启动未开始的组。未到验证间隔就用 `--stop-after` 暂停时只保存断点，避免额外选择最佳模型。中断时尚无断点的目录需要另选输出路径。
-- 汇总输出 CSV，包含末轮及最佳 EMA 的归一化动作 MSE、最佳 EMA 对应的物理误差。只合并相同数据清单、划分、动作空间和训练设置的完整运行。离线误差不能代替真机成功率。
-- 仅训练某一组可用 `python scripts/train_flowdp3.py --ablation C --action-key action_joint --device cuda --wandb-mode disabled`。训练侧支持四组，在线推理仍遵循第 3 节的输入限制。
-
 ### 短训练与可视化
 
 [短测配置](configs/train/pick_place.yaml)为四组共用，使用 2048 点、两层半径 0.04 / 0.14 m。两次速度预测共享权重并参与反传，损失为分段终点误差加 1e-5 倍的速度一致性误差。采样沿用原配置的零随机扩散系数和 10 步求解。
 
-**默认使用参考项目的完整网络。** FiLM U-Net 三个阶段的通道数为 `[512, 1024, 2048]`，直接运行下方命令即可。`--full-size` 仍可显式指定这一宽度。此前使用 `[64, 128, 256]` 的短测权重只适用于对应的小网络，不能在完整网络上直接续训。
+**默认使用参考项目的完整网络。** FiLM U-Net 三个阶段的通道数为 `[512, 1024, 2048]`。`--full-size` 仍可显式指定这一宽度。此前使用 `[64, 128, 256]` 的短测权重只适用于对应的小网络，不能在完整网络上直接续训。
 
-训练和验证默认每批使用 **80 个窗口**。可省略 `--batch-size 80`，也可以用 `--batch-size` 指定其他大小。以下三种方式任选一种。在线模式需要先登录 W&B。
+训练和验证默认每批使用 **80 个窗口**。可省略 `--batch-size 80`，也可以用 `--batch-size` 指定其他大小。下面是可选的 W&B 在线训练示例，先用 `wandb login` 登录，再任选一种。如果只需要上面的本地联调结果，可跳过这些示例。
 
 #### 单独训练 J7（关节空间）
 
@@ -183,11 +214,37 @@ do
 done
 ```
 
+### 四组点云消融
+
+四组共用同一份 `v1_observed` 导出，同一动作空间下使用相同的示教划分、窗口采样、状态网络和 U-Net 初始权重。点云编码器单独初始化，种子记在 `run.json` 的 `encoder_seed`。单组训练默认 D。
+
+| 组别 | 每帧点云 | 编码器 | 编码器参数量 |
+|---|---|---|---:|
+| A | 基座 XYZ，3 维 | PointNet++ SSG v2 | 164,416 |
+| B | 相对 TCP 位移及距离，4 维 | PointNet++ SSG v2 | 164,480 |
+| C | 基座 XYZ，3 维 | 自研关系编码器，内部计算到基座原点的距离 | 198,450 |
+| D | 相对 TCP 位移及距离，4 维 | 自研末端关系编码器 | 198,450 |
+
+A/C 读取 `observation.point_cloud`。B/D 使用 `observation.pointcloud_distance`，训练前按相同点序核对前三维等于 XYZ 减去同帧未归一化的 `state[12:15]`，第四维等于位移模长。普通编码器在第二层后拼接中心坐标与局部特征，经过 259→256 的全局 MLP，再做最大池化。**单帧版本只接受 `n_obs_steps=1`。** 原有双帧模型的 U-Net 条件层输入宽度从 384 改为 256，四组旧权重和断点都需要重新训练。可直接复用已有的示教和导出的数据集，训练脚本会重算统计量。
+
+以下示例在一张显卡上串行训练 A、B、C，每组 20 次更新，只记录本地指标。要同时重跑基线，两个命令都使用 `--groups A B C D`。E10 改用 `--action-key action_ee` 和 `E10` 目录。
+
+```bash
+python scripts/train_ablation.py --task-id 0 --groups A B C \
+  --action-key action_joint --device cuda --batch-size 80 --steps 20 --seed 42 --wandb-mode disabled
+python scripts/summarize_ablation.py outputs/ablation/pick_place/J7 --groups A B C --seed 42
+```
+
+- 输出按 `<输出根目录>/<任务名>/<J7或E10>/<组别>/seed_<种子>/` 隔离。默认根目录为 `outputs/ablation`。重复训练时指定新的 `--output`，已有目录不会被覆盖。
+- 原训练命令追加 `--resume` 可跳过已完成的组、恢复已有断点、启动未开始的组。未到验证间隔就用 `--stop-after` 暂停时只保存断点，避免额外选择最佳模型。中断时尚无断点的目录需要另选输出路径。
+- 汇总输出 CSV，包含末轮及最佳 EMA 的归一化动作 MSE、最佳 EMA 对应的物理误差。只合并相同数据清单、划分、动作空间和训练设置的完整运行。离线误差不能代替真机成功率。
+- 仅训练某一组可用 `python scripts/train_flowdp3.py --ablation C --action-key action_joint --device cuda --wandb-mode disabled`。训练侧支持四组，在线推理仍遵循第 3 节的输入限制。
+
 ### W&B、输出目录与断点恢复
 
 需要代理时将 `WANDB_HTTP_PROXY`、`WANDB_HTTPS_PROXY` 分别设为训练终端使用的 HTTP、HTTPS 代理。项目名为 `songling-flowdp3`，记录配置、训练指标、验证误差和动作对照图。原始文件和模型保留在本地。省略模式时默认 `offline`，完全关闭 W&B 用 `--wandb-mode disabled`。CPU 调试可用 `--device cpu --val-windows 8`，默认评估所有验证窗口。
 
-每次自动生成独立的 `outputs/` 子目录。`metrics.jsonl` 保存逐步指标，`validation-*.png` 显示预测与目标。`best_ema/` 按同一动作空间的验证集 8 步归一化 MSE 选择，包含权重、配置和处理器。`latest.pt` 在验证、保存间隔和结束时更新，包含普通权重、EMA、优化器、统计量和随机状态。续训时保持总步数、模型、数据划分和日志模式一致。
+单组训练未指定 `--output` 时，脚本会在 `outputs/` 下按任务、组别、动作空间、种子和时间创建独立目录。`metrics.jsonl` 保存逐步指标，`validation-*.png` 显示预测与目标。`best_ema/` 按同一动作空间的验证集 8 步归一化 MSE 选择，包含权重、配置和处理器。`latest.pt` 在验证、保存间隔和结束时更新，包含普通权重、EMA、优化器、统计量和随机状态。续训时保持总步数、模型、数据划分和日志模式一致。
 
 ```bash
 # 在一个尚未使用的目录测试中断和恢复
@@ -195,6 +252,8 @@ python scripts/train_flowdp3.py --steps 3 --stop-after 2 --output outputs/resume
 python scripts/train_flowdp3.py --steps 3 --resume --output outputs/resume-demo --val-windows 4 --wandb-mode disabled
 python scripts/eval_flowdp3.py outputs/resume-demo/latest.pt --device cuda
 ```
+
+<a id="inference"></a>
 
 ## 3. 推理
 
@@ -204,24 +263,29 @@ python scripts/eval_flowdp3.py outputs/resume-demo/latest.pt --device cuda
 
 ### 准备新权重
 
-两份推理配置默认读取 `outputs/pick_place-D-J7-single/best_ema`。在第 2 节准备好数据集后，可以在训练机用下面的命令做 20 步联调。正式训练按实验计划指定步数和批大小。使用新目录，避免覆盖旧结果。
+从 [AMD 训练机的 D/J7 训练结果](#first-train)中取出同一次运行的 `run.json` 和完整 `best_ema/`，复制到 **NVIDIA 笔记本**。默认推理配置在笔记本上读取以下目录。
 
-```bash
-python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joint \
-  --device cuda --steps 20 --batch-size 80 --seed 42 --wandb-mode disabled \
-  --output outputs/pick_place-D-J7-single
+```text
+/home/mecx/songling/outputs/pick_place-D-J7-single/
+├── run.json
+└── best_ema/
 ```
 
-将同一轮的 `run.json` 和完整 `best_ema/` 目录复制到 CUDA 机器，保留父子目录关系。其他输出目录可以通过 `--policy.path=实际目录/best_ema` 指定。训练、评估和推理机器使用同一版代码。旧双帧模型无法加载。
+使用其他目录时保留上述父子关系，启动时指定 `--policy.path=实际目录/best_ema`。训练、评估和推理使用同一版代码。旧双帧模型无法加载。
+
+在[已配置 CUDA 环境的笔记本](README.md#cuda)上打开终端，先执行以下命令，再按现场接线选择单臂或双臂流程。
+
+```bash
+cd /home/mecx/songling
+conda activate lerobot-cuda
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+```
 
 ### 单臂 P02 只预测启动
 
 仅在电脑与 **P02 单臂** 独立相连、确认没有其它控制程序时使用。先检查接口状态。普通模式允许控制器在总线上确认接收，应用层只运行接收程序。单臂只听时现场曾只收到重复的 `0x1C1`。关于确认位的区别，见 [CAN 只听模式说明](https://onlinedocs.microchip.com/oxy/GUID-E48B4A26-F201-4F0A-BCBA-16461582816A-en-US-4/GUID-155CE676-0DE6-40B0-971E-3D49FBFF13DC.html)。
 
 ```bash
-conda activate lerobot-cuda
-cd /home/mecx/songling
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 ip -details -statistics link show dev can0
 ```
 
@@ -402,8 +466,8 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3.yaml \
 [联测脚本](tests/test_piper_execution.py) 在内存初始化随机权重，运行点云、模型、RTC 和动作选择。它在驱动入口核对所选动作后，仅将 `task_000_pick_place/episode_000001` 的指定实测动作交给 SDK。遇到无效帧、缺帧或序列耗尽就停止。随机预测只记入日志。
 
 ```bash
-conda activate lerobot-cuda
 cd /home/mecx/songling
+conda activate lerobot-cuda
 export PYTHONPATH="$PWD/lerobot-main/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 # 默认使用归档深度图和内存总线，不连接设备
 python tests/test_piper_execution.py --count 8
