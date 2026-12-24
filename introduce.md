@@ -10,6 +10,16 @@
 
 已有权重可直接从 [第 3 节](#inference) 开始。录制和推理的轨迹都可用 [四画面播放器](visual/README.md) 回放。
 
+**命令怎么读**　先进入各自机器的仓库根目录，再复制代码块。每段命令下方列出可填的值和省略时的行为。标为“开关”的参数只写参数名，如 `--resume`。允许多选的参数用空格分隔，如 `--groups A B C`。`lerobot-rollout` 用 `--参数名=值`，布尔值写 `true` 或 `false`。路径可用绝对路径或相对仓库根目录的路径。`RUN` 是当前终端的目录变量，换终端后要重新赋值。
+
+| [任务编号](configs/tasks.yaml) | 任务 | 录制、导出和训练共用的任务目录名 |
+|---|---|---|
+| `0` | 抓取放置 | `task_000_pick_place` |
+| `1` | 堆叠方块 | `task_001_stack_blocks` |
+| `2` | 打开抽屉 | `task_002_open_drawer` |
+
+录制和回读用 `--task_id`，训练用 `--task-id`，推理用 `--strategy.task_id`。换任务时，编号、数据目录、权重和推理任务要一起换。
+
 <a id="v03"></a>
 <a id="passive"></a>
 
@@ -25,13 +35,26 @@ conda activate lerobot-cuda
 ip -details -statistics link show dev can0
 ```
 
-接口为 `DOWN` 时执行下方命令。已开启且模式正确可跳过。若模式不符，先确认没有其他程序使用接口，再执行 `sudo ip link set dev can0 down`。
+| 填写位置 | 可选值与用途 |
+|---|---|
+| `cd`、`conda activate` 后的值 | 填笔记本上的仓库目录和已安装录制依赖的 Conda 环境名。这里分别为 `/home/mecx/songling`、`lerobot-cuda`。 |
+| `dev can0` | 填实际 CAN 接口名，如 `can0` 或 `can1`。录制时须与 [任务表](configs/tasks.yaml) 的 `recording.interface` 一致。下文同一台机器的接口名一起替换。 |
+| `-details`、`-statistics` | 分别显示链路配置和收发计数。检查模式、速率及错误时保留两项。 |
+
+接口为 `DOWN` 时执行下方命令。已开启且模式正确可跳过。若模式不符，先确认没有其他程序使用接口，再执行 `sudo ip link set dev can0 down`，其中 `down` 关闭指定接口。
 
 ```bash
 sudo ip link set dev can0 type can bitrate 1000000 listen-only on &&
   sudo ip link set dev can0 up &&
   ip -details -statistics link show dev can0
 ```
+
+| 参数 | 可选值与本步要求 |
+|---|---|
+| `dev can0`、`type can` | 填上一步核实的接口名，接口类型固定为 `can`。 |
+| `bitrate 1000000` | 单位为 bit/s，本项目要求 `1000000`（1 Mbit/s）。 |
+| `listen-only` | `on` 只听，`off` 正常收发。**双臂示教必须用 `on`**。 |
+| `up` / `down` | `up` 启用，`down` 关闭。配置在关闭状态下修改。`&&` 表示上一步成功后才执行下一步。最后用 `-details -statistics` 显示配置和计数。 |
 
 确认状态为 `UP`、`ERROR-ACTIVE`、`bitrate 1000000`，且当前模式含 `LISTEN-ONLY`。
 
@@ -40,6 +63,16 @@ sudo ip link set dev can0 type can bitrate 1000000 listen-only on &&
 ```bash
 python -m lerobot.scripts.piper_record --live --task_id 0
 ```
+
+| [录制参数](lerobot-main/src/lerobot/scripts/piper_record.py) | 可填值 | 省略时的行为 |
+|---|---|---|
+| `--live` | 必填开关，启用相机预览和被动录制 | 缺少时拒绝启动 |
+| `--task_id` | 必填。`0` 抓取放置、`1` 堆叠、`2` 开抽屉 | 无默认值 |
+| `--config` | 含任务和录制参数的 YAML 文件 | `configs/tasks.yaml` |
+| `--root` | 任务目录的**上一级**，如 `/mnt/disk/runs`，脚本自动追加任务名和轨迹编号 | `data/runs` |
+| `--slots` | 正整数，每条录制的计划时隙数。例如 `--slots 300` 在 10 Hz 下约 30 秒 | 手动按空格结束 |
+| `--workspace` | 与当前相机、机械臂和录制模式匹配的标定 JSON 文件 | 正式录制用 `data/runs/v03/workspace.json`，改 `--root` 不会改变此路径 |
+| `--diagnostic` | 开关，使用诊断标定，默认文件为 `data/runs/v03/diagnostic_2048.json`。诊断数据不能用于正式训练 | 正式示教 |
 
 **空格开始 → 完成示教 → 空格停止 → S 标记成功。** 重复这一流程可连续录制多条。
 
@@ -56,7 +89,20 @@ sudo ip link set dev can0 down
 python -m lerobot.scripts.piper_replay --task_id 0
 ```
 
-检查有效观测数和动作缺失情况。需要看画面时运行 `python -m visual`。把整个 `data/runs/task_000_pick_place/` 复制到训练机仓库的同一相对路径，保留每条轨迹的图像、标定和 CAN 日志。
+| [回读参数](lerobot-main/src/lerobot/scripts/piper_replay.py) | 可填值与用途 |
+|---|---|
+| `dev can0 down` | 关闭本次使用的接口。离线回读本身无需连接 CAN。 |
+| `--task_id` | `0` 抓取放置、`1` 堆叠、`2` 开抽屉。读取该任务下已写完的轨迹，不加 `--export` 时只检查。 |
+| `--root`、`--config` | 按任务读取时分别填原始任务目录的上一级、任务 YAML。默认 `data/runs`、`configs/tasks.yaml`。 |
+| `--episodes` | 指定一个或多个原始轨迹目录，例如 `--episodes data/runs/task_000_pick_place/episode_000003`。代替 `--task_id`，路径直接指向轨迹。 |
+| `--log` | 单个 CAN 日志路径，如轨迹目录中的 `can.log.gz`，只做总线统计。 |
+| `--session`、`--workspace` | 检查静态标定时分别填含 `session.json` 的会话目录和配套工作区 JSON，两项一起用。 |
+| `--plot`、`--frame` | 只选一条轨迹时可写 `--plot check.png --frame 12`。输出文件须为新路径，帧号从 `0` 开始，默认 `0`，必须是有效观测。不能同时导出。 |
+| `--export`、`--hold-rule` | 本步均省略。`--export` 可单独使用或跟新数据集目录，`--hold-rule` 后填已验证的补值规则 JSON。具体组合见[导出训练集](#export)。 |
+
+**输入四选一**　`--task_id`、`--episodes`、`--log`、`--session` 必须且只能选一个。只有前两种输入可用于绘图、导出或按规则修复。单写 `--export` 而不指定输出目录时，输入必须选 `--task_id`。
+
+检查有效观测数和动作缺失情况。需要看画面时见[回放命令及参数](#playback)。把整个 `data/runs/task_000_pick_place/` 复制到训练机仓库的同一相对路径，保留每条轨迹的图像、标定和 CAN 日志。
 
 <a id="training"></a>
 <a id="transfer"></a>
@@ -73,6 +119,15 @@ export HF_HOME="$PWD/outputs/hf-cache" HF_HUB_OFFLINE=1
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 ```
 
+| 填写位置 | 可选值与用途 |
+|---|---|
+| `cd`、`source` 后的路径 | 分别填 AMD 机器上的仓库目录和虚拟环境激活脚本。按 [ROCm 安装流程](README.md#rocm) 安装后用 `.venv-rocm/bin/activate`。 |
+| `unset PYTHONPATH LD_LIBRARY_PATH` | 清除当前终端继承的 Python 和动态库搜索路径，避免混入 ROS 或其他环境的依赖。 |
+| `HF_HOME`、`HF_HUB_OFFLINE` | 前者填可写缓存目录，`$PWD` 是当前目录。后者用 `1` 离线读取、`0` 允许联网。本流程使用本地数据，保留 `1`。 |
+| `OMP_NUM_THREADS`、`OPENBLAS_NUM_THREADS` | CPU 线程数，均填正整数。这里分别用 `4` 和 `1`。 |
+
+<a id="export"></a>
+
 ### 2.1 导出训练集
 
 已有 `data/datasets/task_000_pick_place/meta/piper.json` 和配套数据时，直接跳到 [训练](#first-train)。
@@ -81,7 +136,15 @@ export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 python -m lerobot.scripts.piper_replay --task_id 0 --export
 ```
 
-默认只导出成功示教，缺失动作处切分轨迹。导出不会覆盖已有目录。追加示教后可改用 `--export data/datasets_v2/task_000_pick_place`，训练时相应增加 `--datasets-root data/datasets_v2`。
+| 参数 | 可填值与默认行为 |
+|---|---|
+| `--task_id` | `0` 抓取放置、`1` 堆叠、`2` 开抽屉。按任务导出时只选成功示教。 |
+| `--root`、`--config` | 分别填原始任务目录的上一级和任务表路径，默认 `data/runs` 和 `configs/tasks.yaml`。 |
+| `--export` | 不写此项只回读。单写 `--export` 自动生成 `data/datasets/任务目录名`。也可直接跟**完整的新任务目录**，例如 `--export data/datasets_v2/task_000_pick_place`。 |
+| `--episodes` | 可代替 `--task_id`，空格分隔同任务、同标定的成功轨迹目录。此时 `--export` 后必须显式填目标目录。 |
+| `--hold-rule` | 可选，填已独立验证的补值规则 JSON，回读时也可用。带此参数导出为 `v2_repaired`。**当前训练只接受省略此项得到的 `v1_observed`**，缺失动作处切分轨迹。 |
+
+导出不会覆盖已有目录。若导出到 `data/datasets_v2/task_000_pick_place`，训练时填 `--datasets-root data/datasets_v2`，脚本会自动追加任务目录名。
 
 <a id="first-train"></a>
 
@@ -97,34 +160,100 @@ python -m lerobot.scripts.piper_replay --task_id 0 --export
 RUN=outputs/pick_place-D-J7-REL-seed42
 python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joint \
   --joint-mode relative --device cuda --batch-size 80 --seed 42 \
+  --steps 50000 --val-every 5000 --save-every 5000 \
   --wandb-mode online --output "$RUN"
 ```
 
-单组和消融实验默认每个模型训练 **50,000 步，每 5,000 步验证并滚动覆盖完整断点 `latest.pt`**，等价于 `--steps 50000 --val-every 5000 --save-every 5000`。验证集 `val/action_mse` 创新低时另外更新 `best_ema/`。训练结束或按 `--stop-after` 计划暂停也会保存完整断点。新实验的 `RUN` 目录必须尚未创建。只记录本地指标可改用 `--wandb-mode disabled`。
+| [单组训练参数](scripts/train_flowdp3.py) | 可填值与用途 | 省略时 |
+|---|---|---|
+| `--task-id` | `0` 抓取放置、`1` 堆叠、`2` 开抽屉 | `0` |
+| `--ablation` | 选一组。`A` 基座 XYZ + PointNet++，`B` 相对夹爪的位移和距离 + PointNet++，`C` 基座 XYZ + 关系编码器，`D` 相对夹爪的位移和距离 + 关系编码器。真机执行选 `D` | `D` |
+| `--action-key` | `action_joint` 为 J7（六关节角和夹爪开度），`action_ee` 为 E10（末端位置 3 维、旋转 6 维和夹爪开度）。当前真机只用 J7 | `action_joint` |
+| `--joint-mode` | `absolute` 绝对关节角，`relative` 相对窗口起点的关节角偏移。**仅 `action_joint` 可选 `relative`**，夹爪始终用绝对开度 | `absolute`，本例显式选 `relative` |
+| `--device` | `cuda` 使用 GPU（ROCm 和 NVIDIA 都填这个），`cpu` 用于 CPU 测试 | `cuda` |
+| `--batch-size` | 正整数，每步训练的窗口数。显存不足时可减小 | `80` |
+| `--seed` | 整数随机种子。同一组对照实验使用相同值 | `42` |
+| `--steps` | 正整数，每个模型计划训练的总步数 | `50000` |
+| `--val-every` | 正整数，每隔多少步验证一次 EMA 模型 | `5000` |
+| `--save-every` | 正整数，每隔多少步覆盖一次完整断点 `latest.pt` | `5000` |
+| `--wandb-mode` | `online` 登录并上传指标和图表，`offline` 本地记录 W&B 日志，`disabled` 关闭 W&B，仍保留项目本地指标 | `offline`，本例显式选 `online` |
+| `RUN`、`--output` | `RUN` 填本次实验目录。`--output "$RUN"` 使用该目录，新训练要求目录尚不存在，续训则指向原目录 | 不传 `--output` 时自动生成 `outputs/任务名-组别-动作标签-seed种子-时间戳` |
+
+| 其他可选参数 | 可填值与默认行为 |
+|---|---|
+| `--config` | 训练 YAML 路径，默认 [configs/train/pick_place.yaml](configs/train/pick_place.yaml)。若文件指定了 `action_key`、`joint_mode` 或 `ablation`，须与所选参数一致。 |
+| `--datasets-root` | 导出任务目录的**上一级**，默认 `data/datasets`。不要在末尾再加 `task_000_pick_place`。 |
+| `--val-recordings` | 一个或多个原始轨迹编号，默认 `episode_000002`。例如 `--val-recordings episode_000002 episode_000005` 将整条示教留作验证，训练集也要留有可用轨迹。 |
+| `--val-windows` | 非负整数。默认 `0` 使用全部验证窗口，正整数限制验证窗口数，例如 `8`。 |
+| `--target-action-fps` | 目标动作频率，正整数，须整除数据集帧率。10 Hz 数据可填 `1`、`2`、`5`、`10`。默认配置为 `10`，当前推理要求 `10`。 |
+| `--sampling-stride` | 默认配置为 `auto`，也可填正整数。数据集帧率必须等于目标频率乘以步长，例如 10 Hz 数据选 `5` Hz 时步长为 `2`。每个 16 步窗口至少需 `15 × 步长 + 1` 帧连续数据。 |
+| `--full-size` | 开关，强制设置网络各层宽度为 `[512, 1024, 2048]`。省略则沿用 YAML，当前默认文件已是这个尺寸。 |
+| `--warmup` | 整数，默认 `0` 使用恒定学习率。填 `1` 到 `steps − 1` 时，先预热指定步数，再按余弦衰减。 |
+| `--stop-after` | 从 `1` 到 `--steps` 的整数，表示**累计到第几步暂停**。例如总步数 `50000`、此项 `20000`，会在第 20,000 步保存完整断点并退出。省略则跑到计划总步数。 |
+| `--resume` | 开关，须指定原 `--output`。在原命令后加 `--resume`，去掉已到达的 `--stop-after`。沿用原数据、模式、总步数、验证间隔、W&B 模式等，允许更改 `--save-every`。 |
+
+**保存和续训**　默认训练 50,000 步，每 5,000 步验证并覆盖 `latest.pt`，只保留一个滚动完整断点。计划训练的最后一步总会验证并保存，按 `--stop-after` 提前暂停时也会保存完整断点。验证集 `val/action_mse` 创新低时更新 `best_ema/`。`--resume` 只能继续未完成的计划，已跑完 50,000 步后不能直接把 `--steps` 改成 60,000 续训。
 
 **绝对关节角对照**用 `--joint-mode absolute`（省略时默认）并换一个输出目录。旧权重按绝对模式加载。两种模式的权重、断点和归一化统计量不能混用，相对模式要重新训练。跨模式比较使用还原后的关节角误差、TCP 误差和 Jerk，归一化 MSE 仅用于同一运行内选优。
 
 | 目的 | 操作 |
 |---|---|
 | 查看指标 | 读 `$RUN/metrics.jsonl`、`validation-*.png` 和 `joint-jerk-*.png`。W&B 对应 `val/predictions` 和 `val/joint_jerk` |
-| 断点续训 | 保持原目录、关节模式、总步数和验证间隔等参数，原命令追加 `--resume`。恢复旧实验时按其 `run.json` 显式指定 `--steps`、`--val-every` |
-| 离线评估 | `python scripts/eval_flowdp3.py "$RUN/latest.pt" --device cuda` |
+| 核对旧实验 | 查看 `$RUN/run.json`，恢复旧实验时按原值显式指定 `--steps`、`--val-every` 等参数 |
 | 送回推理机 | 将 `$RUN/run.json` 和完整的 `$RUN/best_ema/` 一起复制到笔记本的同名目录 |
 
 J7 验证在每个窗口的前 8 步绝对关节角上独立计算三阶差分，按动作采样频率换算成 °/s³。图中对照示教和预测的均方根值，不含夹爪、RTC 切换或机械臂反馈。
+
+### 2.3 离线评估完整断点
+
+```bash
+python scripts/eval_flowdp3.py "$RUN/latest.pt" --device cuda
+```
+
+| [评估参数](scripts/eval_flowdp3.py) | 可填值与默认行为 |
+|---|---|
+| `"$RUN/latest.pt"` | 必填的第一个位置参数，填完整 `.pt` 断点文件路径。评估其中的 EMA 权重，不能填 `best_ema/` 目录。需能按断点记录的路径读取原训练数据集和标定。 |
+| `--device` | 填 PyTorch 可用设备名，如 `cuda`（ROCm 或 NVIDIA GPU）或 `cpu`。默认 `cpu`。 |
+
+终端打印验证指标。使用 `latest.pt` 时会在同目录写入 `latest.png`，J7 还会生成 `latest.joint-jerk.png`。
 
 <a id="四组点云消融"></a>
 
 <details>
 <summary>可选实验 · 四组点云消融与末端动作</summary>
 
-A、C 使用基座系 XYZ，B、D 使用相对夹爪中心的位移与距离。A、B 使用 PointNet++，C、D 使用关系编码器。以下为绝对 J7 对照。相对实验给训练命令加 `--joint-mode relative`，汇总目录改为 `outputs/ablation/pick_place/J7-REL`。末端动作 E10 用 `--action-key action_ee`，不支持相对关节模式。
+**依次训练所选组别**　以下示例使用绝对 J7，每组单独训练 50,000 步。
 
 ```bash
 python scripts/train_ablation.py --task-id 0 --groups A B C D \
   --action-key action_joint --device cuda --seed 42 --wandb-mode disabled
+```
+
+| [消融训练参数](scripts/train_ablation.py) | 可填值与默认行为 |
+|---|---|
+| `--task-id` | `0` 抓取放置（默认）、`1` 堆叠、`2` 开抽屉。 |
+| `--groups` | `A`、`B`、`C`、`D` 中选一组或多组，空格分隔、不能重复，按填写顺序训练。默认 `A B C D`，只跑前三组填 `--groups A B C`。本命令不接收 `--ablation`。 |
+| 组别含义 | `A`、`C` 输入基座系 XYZ，`B`、`D` 输入相对夹爪的位移和距离。`A`、`B` 使用 PointNet++，`C`、`D` 使用关系编码器。 |
+| `--action-key`、`--joint-mode` | `action_joint`（默认）配 `absolute`（默认）生成 `J7`，配 `relative` 生成 `J7-REL`。`action_ee` 生成 `E10`，只能用 `absolute` 或省略模式。 |
+| `--device`、`--seed` | 设备填 `cuda`（默认，含 ROCm）或 `cpu`。种子填整数，默认 `42`。 |
+| `--wandb-mode` | `online` 联网上传、`offline` 本地记录（默认）、`disabled` 关闭 W&B（本例）。 |
+| `--output` | 输出根目录，默认 `outputs/ablation`。脚本自动追加 `任务名/动作标签/组别/seed_种子`，例如 `pick_place/J7/A/seed_42`。 |
+| `--resume` | 开关。跳过已完成组，从 `latest.pt` 恢复未完成组，并启动尚未创建的组。已有目录缺少断点时会报错。 |
+| `--steps`、`--val-every`、`--save-every`、`--batch-size` | 都填正整数，每组默认分别为 `50000`、`5000`、`5000`、`80`。其余数据、采样、验证、预热与暂停参数同 [单组训练](#first-train)。 |
+
+**汇总已完成的组别**
+
+```bash
 python scripts/summarize_ablation.py outputs/ablation/pick_place/J7 --groups A B C D --seed 42
 ```
+
+| [汇总参数](scripts/summarize_ablation.py) | 可填值与默认行为 |
+|---|---|
+| `outputs/ablation/pick_place/J7` | 必填的第一个位置参数。填到动作标签这一层，末尾选 `J7`（绝对关节）、`J7-REL`（相对关节）或 `E10`（末端）。相对实验示例为 `outputs/ablation/pick_place/J7-REL`。 |
+| `--groups` | 从 `A B C D` 中选一个或多个已训练完成的组，空格分隔。默认四组，若只训练了前三组就填 `--groups A B C`。 |
+| `--seed` | 整数，默认 `42`，须与训练时一致。脚本按这个值查找每组的 `seed_42` 等目录。 |
+
+脚本核对数据集、验证划分和训练设置，向终端输出 CSV，列出各组最佳和最后一次验证结果。
 
 </details>
 
@@ -145,6 +274,14 @@ ls "$RUN/run.json" "$RUN/best_ema/model.safetensors" "$RUN/best_ema/evaluation.j
 ip -details -statistics link show dev can0
 ```
 
+| 填写位置 | 可填值与用途 |
+|---|---|
+| `cd`、`conda activate` 后的值 | 分别填 NVIDIA 笔记本的仓库路径和已安装推理依赖的环境名。示例为 `/home/mecx/songling`、`lerobot-cuda`。 |
+| `PYTHONPATH` | 将当前仓库根目录 `$PWD` 加到 Python 搜索路径最前面，保留已有路径。进入仓库后原样执行。 |
+| `RUN` | 填本机已同步的**实验目录**，目录内应同时有 `run.json` 和完整的 `best_ema/`。示例是已有的绝对 J7。相对 J7 示例改填 `RUN=outputs/pick_place-D-J7-REL-seed42`。 |
+| `ls` 后的三个路径 | 用于检查训练配置、权重和最佳验证记录。只需改 `RUN`，保留文件名。复制模型时还要保留 `best_ema/` 内的处理器、归一化统计量及采样配置。 |
+| `dev can0`、`-details`、`-statistics` | 填实际接口名，如 `can0` 或 `can1`。后两项显示接口配置与计数。换接口时，预览和执行命令也要加对应的 `--robot.interface=can1`。 |
+
 **以下命令仅用于单独连接 P02。** 确认 P01 未接入、没有其他控制程序。接口为 `DOWN` 时执行下方命令。若已开启，确认状态为 `UP`、`ERROR-ACTIVE`、1 Mbit/s，且当前模式不含 `LISTEN-ONLY`。
 
 ```bash
@@ -152,6 +289,12 @@ sudo ip link set dev can0 type can bitrate 1000000 listen-only off &&
   sudo ip link set dev can0 up &&
   ip -details -statistics link show dev can0
 ```
+
+| 参数 | 可选值与本步要求 |
+|---|---|
+| `dev can0`、`type can`、`bitrate 1000000` | 三处接口名保持一致。类型用 `can`，PiPER 总线速率固定为 `1000000` bit/s。 |
+| `listen-only` | `off` 正常收发，**仅限单独连接 P02**。`on` 只听，用于双臂示教。此开关只决定接口模式，真机动作还需单独授权。 |
+| `up` / `down` | `up` 启用，`down` 关闭。只有接口关闭时才修改配置。`&&` 表示前一步成功才继续，最后用 `-details -statistics` 核对配置和计数。 |
 
 ### 3.2 先只预测
 
@@ -161,6 +304,33 @@ sudo ip link set dev can0 type can bitrate 1000000 listen-only off &&
 lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
   --policy.path="$RUN/best_ema" --robot.single_arm=true --duration=60
 ```
+
+| 预览参数 | 可填值与默认行为 |
+|---|---|
+| `--config_path` | 两份只预测配置任选其一。`configs/inference/piper_flowdp3_rtc.yaml` 为 Guided RTC（D/J7），[configs/inference/piper_flowdp3.yaml](configs/inference/piper_flowdp3.yaml) 为同步预测（B/J7 或 D/J7）。均要求单帧、2,048 个矢量点、10 Hz。 |
+| `--policy.path` | 填完整的本地 `best_ema/` 目录，例如 `"$RUN/best_ema"`。两份 YAML 预填 `outputs/pick_place-D-J7-single/best_ema`，一般都要覆盖。绝对或相对模式随权重读取，无需添加训练参数 `--joint-mode`。 |
+| `--robot.single_arm` | `true` 表示只接 P02 且 CAN 为正常模式（本例），`false` 为只听模式（预览默认值，要求 `LISTEN-ONLY`）。两种预览都不发送动作。 |
+| `--duration` | 每轮预测的时长上限，填有限的非负秒数。`60` 表示 60 秒，默认 `0` 表示不限时。 |
+| `--strategy.task_id` | `0` 抓取放置（默认）、`1` 堆叠、`2` 开抽屉。必须与 `run.json` 一致，换任务时显式填写，例如 `--strategy.task_id=1`。 |
+| `--robot.interface`、`--robot.workspace` | CAN 接口名和工作区 JSON 路径，默认 `can0` 和 `data/runs/v03/workspace.json`。标定 ID 和点数须与训练一致。 |
+| `--robot.output` | 日志根目录，默认 `data/inference`，程序自动新建 `shadow_*` 子目录。 |
+| `--device`、`--fps` | 本项目的 PiPER 推理只接受 `cuda` 和 `10`，两份配置都已设好。 |
+
+<details>
+<summary>预览和真机共用的推理参数（按需展开）</summary>
+
+命令行按 `--字段名=值` 覆盖 YAML，例如 `--strategy.warmup=5`。以下默认值来自本项目提供的配置。RTC 专用参数不用于同步预测。
+
+| 参数 | 可填值与默认行为 |
+|---|---|
+| `--strategy.warmup` | 正整数，正式预测前的预热次数，默认 `5`。 |
+| `--strategy.visualize`、`--strategy.gpu_geometry`、`--strategy.use_cudnn` | 各填 `true` 或 `false`，依次控制四画面窗口、GPU 几何处理和 cuDNN。配置依次为 `true`、`true`、`false`。按本文窗口按键操作时保留可视化。 |
+| `--strategy.cuda_graphs` | 同步预测配置为 `true`，可设为 `false`。Guided RTC 必须为 `false`。 |
+| `--inference.queue_threshold`、`--inference.rtc.execution_horizon` | RTC 队列阈值和前缀步数，默认分别为 `11` 和 `6`。均为正整数，须满足 `1 ≤ 前缀步数 ≤ 队列阈值 < 16`。 |
+| `--inference.rtc.prefix_attention_schedule` | 控制前缀过渡区间的引导权重。`ZEROS` 在该区间取零，`ONES` 取一，`LINEAR` 线性衰减，`EXP` 指数衰减。配置为 `EXP`。 |
+| `--inference.rtc.max_guidance_weight` | 引导权重上限，填有限正数，配置为 `10.0`。 |
+
+</details>
 
 单击四画面窗口，按 **空格** 开始预测，每轮最多 60 秒。**R** 清空队列并返回等待，**Q** 退出。
 
@@ -186,6 +356,23 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_execute.yaml \
   --policy.path="$RUN/best_ema" --robot.allow_motion=true
 ```
 
+| 真机执行参数 | 可填值与当前执行配置 |
+|---|---|
+| `--config_path` | 本步使用 `configs/inference/piper_flowdp3_execute.yaml`，要求交互式 Guided RTC 和 D/J7 权重。只预览请用第 3.2 节的命令。 |
+| `--policy.path` | 填已通过预览的本地 `"$RUN/best_ema"` 目录，需有 `evaluation.json`。YAML 预填 `outputs/pick_place-D-J7-single/best_ema`，请按实际目录覆盖。不能填 `latest.pt`。 |
+| `--robot.allow_motion` | `false`（默认）拒绝启动真机执行。**`true` 授权运动，按当前配置启动时就会回位**。 |
+| `--robot.single_arm` | 布尔值。真机配置已设为 `true`，要求只接 P02 且 CAN 正常收发。`false` 会拒绝执行。 |
+| `--strategy.task_id`、`--duration` | 任务填 `0` 抓取放置（默认）、`1` 堆叠、`2` 开抽屉，与权重一致。时长填非负有限秒数，默认 `0` 不限时，正数到时按正常结束流程处理。 |
+| `--robot.interface`、`--robot.workspace`、`--robot.output` | 分别填 CAN 接口名、标定 JSON 和归档根目录。默认 `can0`、`data/runs/v03/workspace.json`、`data/inference`。与预览保持一致。 |
+| `--robot.speed_percent`、`--robot.home_speed_percent` | MOVE J 推理速度和回位速度，各填 `1` 到 `100` 的整数百分比，执行配置分别为 `50` 和 `10`。 |
+| `--robot.gripper_effort` | 推理和回位共用，填 `0` 到 `5000` 的整数，每单位 0.001 N·m。执行配置为 `1000`，不可留空。 |
+| `--robot.home_on_start` | `true` 启动时回位（当前配置），`false` 跳过启动回位。按 R 回位仍使用配置的目标。 |
+| `--robot.home_joint_deg`、`--robot.home_gripper_width_mm` | 回位目标须成对设置。前者按 J1–J6 填六个有限角度，例如 `'[-0.3,0,-0.6,-3.8,12.6,0]'`，单位为度。后者填非负毫米数，当前为 `5`。均须在 SDK 限位内。 |
+| `--strategy.pause_on_focus_loss`、`--strategy.save_episode` | 各填 `true` 或 `false`，分别控制窗口失焦暂停和保存实验轨迹。当前均为 `true`。 |
+| `--strategy.save_queue_capacity` | 写盘队列容量，填 `1` 到 `128` 的整数，当前为 `16`。 |
+
+表中的数值范围是程序接受的输入范围。改变速度、力矩或回位目标前，需重新确认现场安全条件和完整运动路径。
+
 </details>
 
 <a id="piper-live-keys"></a>
@@ -204,8 +391,29 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_execute.yaml \
 
 ```bash
 sudo ip link set dev can0 down
+```
+
+| 参数 | 可填值与用途 |
+|---|---|
+| `dev can0 down` | `can0` 换成本次实际启用的接口名。`down` 关闭该接口，`up` 会重新启用。只回放已有文件时跳过此命令。 |
+
+```bash
 python -m visual
 ```
+
+| [回放参数](visual/README.md) | 可填值与默认行为 |
+|---|---|
+| 不加参数 | 在本机启动播放器并打开 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)，可选择录制或推理轨迹。按 Ctrl+C 关闭服务。 |
+| `--runs-root`、`--inference-root` | 分别填原始录制和真机归档的根目录，默认 `data/runs` 和 `data/inference`，下方应有任务和轨迹目录。 |
+| `--port` | 整数 `0` 到 `65535`，默认 `8765`。端口被占用时填 `0` 自动分配，按终端打印的地址打开。 |
+| `--open` / `--no-open` | 二选一开关，分别为自动打开或不打开浏览器。默认启动服务时打开，导出 HTML 时不打开。 |
+| `--recording`、`--inference`、`--dataset` | 最多选一种数据源。前两项分别填单条录制或真机推理的 `episode_XXXXXX/` 目录。第三项填含 `meta/piper.json` 的导出任务目录，例如 `data/datasets/task_000_pick_place`。 |
+| `--serve` | 开关。指定 `--recording` 或 `--inference` 时，加它按需播放，省略则导出 HTML。未选数据源时默认启动服务。不能与 `--dataset` 或 `--output` 同用。 |
+| `--episode` | 仅用于 `--dataset`，填从 `0` 开始的有效数据集片段序号，默认 `0`。一条示教可能切成多段，不能直接填原始轨迹名。 |
+| `--start`、`--stop` | 指定数据源后可填整数帧号，起始帧包含、结束帧不包含。默认从 `0` 到末尾，须满足 `0 ≤ start < stop ≤ 总帧数`。 |
+| `--near`、`--far` | 深度色标的近端和远端，单位为米，默认 `0.2` 和 `1.0`，须满足 `0 < near < far ≤ 65.535`。 |
+| `--workspace` | 推理轨迹匹配的工作区 JSON。省略时优先读轨迹内的 `calibration.json`，再尝试 `data/runs/v03/workspace.json`。 |
+| `--output` | 导出时填尚不存在的 `.html` 文件路径，例如 `visual/outputs/trial_003.html`。省略则在 `visual/outputs/` 自动命名。 |
 
 真机实验保存在 `data/inference/task_000_pick_place/episode_XXXXXX/`。用 `metadata.json` 查看结果，用 `frames.parquet` 对照观测状态和已提交的动作目标。两者时间戳不同，目标值不代表实际到位。播放器从 RGB、深度和状态重建四画面，单帧绘图见 [paint](paint/README.md)。
 
