@@ -165,7 +165,7 @@ python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joi
   --output outputs/pick_place-D-J7-single
 ```
 
-完成后，检查 `outputs/pick_place-D-J7-single/` 下的 `run.json`、`best_ema/` 和 `latest.pt`。重复短测时请换用新的 `--output` 目录。正式训练按实验计划设置步数和批大小。
+完成后，检查 `outputs/pick_place-D-J7-single/` 下的 `run.json`、`best_ema/` 和 `latest.pt`。重复短测时请换用新的 `--output` 目录。正式训练使用下方的 [25,000 步训练命令](#正式训练与可视化)。
 
 ### 动作空间与训练窗口
 
@@ -180,9 +180,11 @@ python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joi
 
 每个任务按完整示教轨迹划分训练集、验证集。同一条示教切出的片段放在同一侧。只输入时刻 `t` 的 `observation.state` 和该帧点云，监督动作从 `t` 到 `t+15`。状态窗口为 `[B,1,23]`，点云为 `[B,1,N,C]`，合并后观测特征为 128 维。评估取预测和标签的前 8 步，首步均为 `t`。每组只选对应的动作列，归一化统计只用训练集计算。点云保持米制。
 
-### 短训练与可视化
+### 正式训练与可视化
 
-[短测配置](configs/train/pick_place.yaml)为四组共用，使用 2048 点、两层半径 0.04 / 0.14 m。两次速度预测共享权重并参与反传，损失为分段终点误差加 1e-5 倍的速度一致性误差。采样沿用原配置的零随机扩散系数和 10 步求解。
+单组训练和批量消融默认**每个模型训练 25,000 步，每 1,000 步验证一次，每 5,000 步保存一次完整断点**。对应参数为 `--steps 25000 --val-every 1000 --save-every 5000`。下方命令沿用这些默认值。
+
+[训练配置](configs/train/pick_place.yaml)为四组共用，使用 2048 点、两层半径 0.04 / 0.14 m。两次速度预测共享权重并参与反传，损失为分段终点误差加 1e-5 倍的速度一致性误差。采样沿用原配置的零随机扩散系数和 10 步求解。
 
 **默认使用参考项目的完整网络。** FiLM U-Net 三个阶段的通道数为 `[512, 1024, 2048]`。`--full-size` 仍可显式指定这一宽度。此前使用 `[64, 128, 256]` 的短测权重只适用于对应的小网络，不能在完整网络上直接续训。
 
@@ -192,25 +194,25 @@ python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joi
 
 ```bash
 python scripts/train_flowdp3.py --task-id 0 --action-key action_joint \
-  --device cuda --steps 20 --batch-size 80 --seed 42 --wandb-mode online
+  --device cuda --batch-size 80 --seed 42 --wandb-mode online
 ```
 
 #### 单独训练 E10（末端空间）
 
 ```bash
 python scripts/train_flowdp3.py --task-id 0 --action-key action_ee \
-  --device cuda --steps 20 --batch-size 80 --seed 42 --wandb-mode online
+  --device cuda --batch-size 80 --seed 42 --wandb-mode online
 ```
 
 #### 依次训练 J7 和 E10
 
-下面的循环先运行 J7，再运行 E10。每个模型各训练 20 步，分别保存权重并创建独立的 W&B 运行记录。
+下面的循环先运行 J7，再运行 E10。每个模型各训练 25,000 步，分别保存权重并创建独立的 W&B 运行记录。
 
 ```bash
 for key in action_joint action_ee
 do
   python scripts/train_flowdp3.py --task-id 0 --action-key "$key" \
-    --device cuda --steps 20 --batch-size 80 --seed 42 --wandb-mode online
+    --device cuda --batch-size 80 --seed 42 --wandb-mode online
 done
 ```
 
@@ -227,11 +229,11 @@ done
 
 A/C 读取 `observation.point_cloud`。B/D 使用 `observation.pointcloud_distance`，训练前按相同点序核对前三维等于 XYZ 减去同帧未归一化的 `state[12:15]`，第四维等于位移模长。普通编码器在第二层后拼接中心坐标与局部特征，经过 259→256 的全局 MLP，再做最大池化。**单帧版本只接受 `n_obs_steps=1`。** 原有双帧模型的 U-Net 条件层输入宽度从 384 改为 256，四组旧权重和断点都需要重新训练。可直接复用已有的示教和导出的数据集，训练脚本会重算统计量。
 
-以下示例在一张显卡上串行训练 A、B、C，每组 20 次更新，只记录本地指标。要同时重跑基线，两个命令都使用 `--groups A B C D`。E10 改用 `--action-key action_ee` 和 `E10` 目录。
+以下示例在一张显卡上串行训练 A、B、C，每组 25,000 步，只记录本地指标。要同时重跑基线，两个命令都使用 `--groups A B C D`。E10 改用 `--action-key action_ee` 和 `E10` 目录。
 
 ```bash
 python scripts/train_ablation.py --task-id 0 --groups A B C \
-  --action-key action_joint --device cuda --batch-size 80 --steps 20 --seed 42 --wandb-mode disabled
+  --action-key action_joint --device cuda --batch-size 80 --seed 42 --wandb-mode disabled
 python scripts/summarize_ablation.py outputs/ablation/pick_place/J7 --groups A B C --seed 42
 ```
 
@@ -244,7 +246,13 @@ python scripts/summarize_ablation.py outputs/ablation/pick_place/J7 --groups A B
 
 需要代理时将 `WANDB_HTTP_PROXY`、`WANDB_HTTPS_PROXY` 分别设为训练终端使用的 HTTP、HTTPS 代理。项目名为 `songling-flowdp3`，记录配置、训练指标、验证误差和动作对照图。原始文件和模型保留在本地。省略模式时默认 `offline`，完全关闭 W&B 用 `--wandb-mode disabled`。CPU 调试可用 `--device cpu --val-windows 8`，默认评估所有验证窗口。
 
-单组训练未指定 `--output` 时，脚本会在 `outputs/` 下按任务、组别、动作空间、种子和时间创建独立目录。`metrics.jsonl` 保存逐步指标，`validation-*.png` 显示预测与目标。`best_ema/` 按同一动作空间的验证集 8 步归一化 MSE 选择，包含权重、配置和处理器。`latest.pt` 在验证、保存间隔和结束时更新，包含普通权重、EMA、优化器、统计量和随机状态。续训时保持总步数、模型、数据划分和日志模式一致。
+单组训练未指定 `--output` 时，脚本会在 `outputs/` 下按任务、组别、动作空间、种子和时间创建独立目录。`run.json` 记录训练参数，`metrics.jsonl` 保存逐步指标，`validation-*.png` 显示预测与目标。
+
+- **推理权重 `best_ema/`**　每 1,000 步验证一次。只有验证集前 8 步归一化动作误差 `val/action_mse` 创新低时，才更新 EMA 权重、配置和处理器。单独验证不会写入完整断点。
+- **续训断点 `latest.pt`**　默认在第 5,000、10,000、15,000、20,000、25,000 步滚动覆盖同一个文件，包含普通权重、EMA、优化器、统计量和随机状态。正常训练结束时总会验证并保存完整断点。计划暂停用 `--stop-after`，到指定步数会保存完整断点，无需等到下个保存间隔。
+- **意外中断**　`--resume` 从最近的 `latest.pt` 继续，之后的训练步数需要重跑。若中断前已经选出更好的 `best_ema/`，续训时会保留它，直到验证误差更低。首个完整断点写入前中断，需要换新目录重新训练。
+
+单组续训时用 `--output` 指向原目录，保持总步数、验证间隔、模型、数据划分和日志模式等参数与原运行一致。旧实验若使用 50,000 步、每 100 步验证，续训时须显式指定 `--steps 50000 --val-every 100`。保存间隔可单独调整。
 
 ```bash
 # 在一个尚未使用的目录测试中断和恢复

@@ -11,6 +11,7 @@ VARIABLE_FIELDS = {
     "parameters",
     "encoder_parameters",
     "pointcloud",
+    "save_every",
     "wandb_mode",
 }
 

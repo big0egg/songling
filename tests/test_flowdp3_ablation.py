@@ -72,6 +72,80 @@ def single_thread():
         torch.set_num_threads(previous)
 
 
+@pytest.mark.parametrize("sweep", [False, True])
+def test_training_schedule_defaults(monkeypatch, sweep):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import train_flowdp3
+
+    monkeypatch.setattr(sys, "argv", ["train"])
+    args = train_flowdp3.arguments(sweep=sweep)
+    assert (args.steps, args.val_every, args.save_every) == (25_000, 1_000, 5_000)
+
+
+def test_validation_between_checkpoints(exported, tmp_path, monkeypatch, single_thread):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import train_flowdp3
+
+    config = tmp_path / "tiny.yaml"
+    config.write_text(
+        "num_points: 512\ndown_dims: [8, 16, 32]\nnum_inference_steps: 1\n"
+    )
+    root = tmp_path / "run"
+    args = [
+        "train_flowdp3",
+        "--config",
+        str(config),
+        "--datasets-root",
+        str(exported),
+        "--output",
+        str(root),
+        "--device",
+        "cpu",
+        "--batch-size",
+        "1",
+        "--wandb-mode",
+        "disabled",
+        "--steps",
+        "7",
+        "--val-every",
+        "2",
+        "--save-every",
+        "5",
+    ]
+    scores = iter([0.5, 0.4, 0.1, 0.3, 0.2])
+    validations = []
+    checkpoint = root / "latest.pt"
+    evaluation = root / "best_ema/evaluation.json"
+
+    def evaluate(*args):
+        return {"val/action_mse": next(scores)}
+
+    def log(self, step, metrics, plot):
+        if plot:
+            validations.append(step)
+        if step < 5:
+            assert not checkpoint.exists()
+        if validations == [2, 4, 6]:
+            raise InterruptedError
+
+    monkeypatch.setattr(train_flowdp3, "evaluate", evaluate)
+    monkeypatch.setattr(train_flowdp3.RunLogger, "log", log)
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(InterruptedError):
+        train_flowdp3.train(train_flowdp3.arguments())
+    saved = torch.load(checkpoint, weights_only=True)
+    assert (saved["step"], saved["best"]) == (5, 0.4)
+    best = json.loads(evaluation.read_text())
+    assert (best["step"], best["val/action_mse"]) == (6, 0.1)
+
+    monkeypatch.setattr(sys, "argv", [*args, "--resume"])
+    train_flowdp3.train(train_flowdp3.arguments())
+    assert validations == [2, 4, 6, 6, 7]
+    final = torch.load(checkpoint, weights_only=True)
+    assert (final["step"], final["best"]) == (7, 0.1)
+    assert json.loads(evaluation.read_text()) == best
+
+
 @pytest.mark.parametrize("action,label", [("action_joint", "J7"), ("action_ee", "E10")])
 def test_sweep_resume_and_summary(
     exported, tmp_path, monkeypatch, single_thread, action, label
@@ -138,6 +212,7 @@ def test_sweep_resume_and_summary(
     meta = folder / "C/seed_42/run.json"
     legacy_run = json.loads(meta.read_text())
     legacy_run.pop("sampling")
+    legacy_run.pop("save_every")
     meta.write_text(json.dumps(legacy_run))
     mixed = summarize_ablation.summarize(folder, ["A", "C"], 42)
     assert [row["sampling_stride"] for row in mixed] == [1, 1]
@@ -268,6 +343,7 @@ def test_verified_legacy_resume_preserves_best_ema(
     checkpoint = root / "latest.pt"
     saved = torch.load(checkpoint, weights_only=True)
     sampling = saved["run"].pop("sampling")
+    saved["run"].pop("save_every")
     saved["best"] = 0.0  # The existing best export must not depend on a new best score.
     torch.save(saved, checkpoint)
     (root / "run.json").write_text(json.dumps(saved["run"]))
@@ -278,7 +354,9 @@ def test_verified_legacy_resume_preserves_best_ema(
     monkeypatch.setattr(sys, "argv", [*args, "--resume"])
     train_flowdp3.train(train_flowdp3.arguments())
     assert json.loads(sidecar.read_text()) == sampling
-    assert json.loads((root / "run.json").read_text())["sampling"] == sampling
+    resumed = json.loads((root / "run.json").read_text())
+    assert resumed["sampling"] == sampling
+    assert resumed["save_every"] == 5_000
 
 
 def test_checkpoint_contract(monkeypatch):

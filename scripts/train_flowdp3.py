@@ -57,15 +57,30 @@ def arguments(*, sweep=False):
     p.add_argument("--full-size", action="store_true")
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--steps", type=int, default=20)
+    p.add_argument(
+        "--steps",
+        type=int,
+        default=25_000,
+        help="Updates per model (default: %(default)s)",
+    )
     p.add_argument(
         "--batch-size",
         type=int,
         default=80,
         help="Windows per batch (default: %(default)s)",
     )
-    p.add_argument("--save-every", type=int, default=500)
-    p.add_argument("--val-every", type=int, default=100)
+    p.add_argument(
+        "--val-every",
+        type=int,
+        default=1_000,
+        help="Validate EMA every N updates (default: %(default)s)",
+    )
+    p.add_argument(
+        "--save-every",
+        type=int,
+        default=5_000,
+        help="Replace latest.pt every N updates (default: %(default)s)",
+    )
     p.add_argument(
         "--val-windows", type=int, default=0, help="0 evaluates every held-out window"
     )
@@ -209,6 +224,7 @@ def train(a, *, skip_completed=False):
         "val_count": len(validation),
         "val_windows": a.val_windows,
         "val_every": a.val_every,
+        "save_every": a.save_every,
         "steps": a.steps,
         "warmup": a.warmup,
         "seed": a.seed,
@@ -225,7 +241,9 @@ def train(a, *, skip_completed=False):
         / f"{task.name}-{a.ablation}-{label}-seed{a.seed}-{time.strftime('%Y%m%d-%H%M%S')}"
     )
     checkpoint = root / "latest.pt"
-    best_sampling = root / "best_ema" / "sampling.json"
+    best_dir = root / "best_ema"
+    best_sampling = best_dir / "sampling.json"
+    best_evaluation = best_dir / "evaluation.json"
     run_path = root / "run.json"
     start, stop, best, run_id = 0, a.stop_after or a.steps, float("inf"), None
     if a.resume:
@@ -238,7 +256,12 @@ def train(a, *, skip_completed=False):
                 raise ValueError(
                     "checkpoint sampling settings differ from the requested action rate"
                 )
-            if (previous | {"sampling": previous_sampling.metadata()}) != run:
+            # The checkpoint interval may change on resume and is absent in older runs.
+            normalized = previous | {
+                "sampling": previous_sampling.metadata(),
+                "save_every": a.save_every,
+            }
+            if normalized != run:
                 raise ValueError(
                     "checkpoint dataset, model or training settings differ"
                 )
@@ -252,14 +275,19 @@ def train(a, *, skip_completed=False):
         start, best, run_id = saved["step"], saved["best"], saved["wandb_id"]
         if start >= stop or ema.num_updates != start:
             raise ValueError("no remaining updates or inconsistent EMA step")
+        # A validation between full checkpoints may have exported a better EMA.
+        if best_evaluation.is_file():
+            recorded = json.loads(best_evaluation.read_text())
+            if start < recorded["step"] <= a.steps:
+                best = min(best, recorded["val/action_mse"])
         rng.set_state(saved["sampler_rng"])
         torch.set_rng_state(saved["cpu_rng"])
         if a.device == "cuda":
             torch.cuda.set_rng_state(saved["gpu_rng"])
-        if "sampling" not in disk_run:
+        if "sampling" not in disk_run and best_dir.is_dir():
             # A verified consecutive-frame checkpoint may keep its old best EMA.
-            if best_sampling.parent.is_dir():
-                best_sampling.write_text(json.dumps(run["sampling"], indent=2))
+            best_sampling.write_text(json.dumps(run["sampling"], indent=2))
+        if disk_run != run:
             run_path.write_text(json.dumps(run, indent=2))
         del saved
     else:
@@ -332,15 +360,14 @@ def train(a, *, skip_completed=False):
                     )
                     if metrics["val/action_mse"] < best:
                         best = metrics["val/action_mse"]
-                        dest = root / "best_ema"
-                        policy.save_pretrained(dest)
-                        pre.save_pretrained(dest)
-                        post.save_pretrained(dest)
+                        policy.save_pretrained(best_dir)
+                        pre.save_pretrained(best_dir)
+                        post.save_pretrained(best_dir)
                         best_sampling.write_text(json.dumps(run["sampling"], indent=2))
-                        (dest / "evaluation.json").write_text(
+                        best_evaluation.write_text(
                             json.dumps({"step": step, **metrics}, indent=2)
                         )
-            if step % a.save_every == 0 or step == stop or plot:
+            if step % a.save_every == 0 or step == stop:
                 save_checkpoint(
                     checkpoint,
                     run,
