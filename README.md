@@ -7,7 +7,7 @@
 | 机器与用途 | Python 环境 | 首次安装 | 环境验收 | 日常操作 |
 |---|---|---|---|---|
 | AMD 训练机 · 离线导出、训练、评估 | uv 管理的 `.venv-rocm` | [安装 ROCm 环境](#rocm) | [检查 ROCm](#check-rocm) | [接收数据并训练](introduce.md#training) |
-| NVIDIA 笔记本 · 录制、回读、推理 | Conda 环境 `lerobot-cuda` | [安装 CUDA 环境](#cuda) | [检查 CUDA](#check-cuda) | [录制](introduce.md#v03) · [推理](introduce.md#inference) |
+| NVIDIA 笔记本 · 录制、回读、推理 | Conda 环境 `lerobot-cuda` | [安装 CUDA 环境](#cuda) | [检查 CUDA](#check-cuda) | [录制](introduce.md#v03) · [推理](introduce.md#inference) · [回放](visual/README.md) |
 
 两台机器使用同一版仓库代码和本地 [LeRobot 0.7.2](lerobot-main/pyproject.toml)。下文使用两台机器各自的仓库路径。若克隆位置不同，调整 `cd` 命令即可。`.venv-rocm/`、`data/` 和 `outputs/` 都由 [Git 忽略](.gitignore)，环境、示教数据和权重需分别准备。
 

@@ -1,4 +1,4 @@
-# Python 3.10+ for generating self-contained recordings
+# Python 3.10+ for recordings and exported datasets. Inference also uses the project LeRobot environment.
 numpy>=1.24
 Pillow>=10
 pyarrow>=14

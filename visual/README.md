@@ -1,61 +1,67 @@
-# PiPER 四画面轨迹回放
+# PiPER 录制与推理回放
 
-本机可直接用浏览器打开 [30 秒真机录制](outputs/replay.html)，按空格开始播放。文件位于 `/home/mecx/songling/visual/outputs/replay.html`。页面已包含整段数据、渲染和播放逻辑，复制这一份 HTML 即可离线查看，无需服务器或 GPU。原始录制和生成文件均由 Git 忽略。
+在项目根目录运行，默认打开本机浏览器。播放器只读已归档文件，不连接 CAN、相机或机械臂，也不运行模型。单帧出图、t-SNE 和 action flow 仍在 [paint](../paint/README.md)。
 
-| 上排左侧 | 上排右侧 |
-|---|---|
-| RGB 彩色画面 | RGB-D 深度对齐后叠加到彩色画面 |
-| **下排左侧** | **下排右侧** |
-| P02 基座系采样点云，颜色表示高度 | 矢量点云，红点为参考点，连线按长度着色 |
-
-下方两图的视角联动。参考点取自同一帧的 `state[12:15]`。当前的 300 帧样例使用诊断标定，红点代表控制器末端 E。使用原装夹爪示教配置时会标注 G。两种情况下都直接使用原始存档点和位移，兼容 512 和 2048 点。
-
-## 操作
-
-| 控件 | 操作 |
-|---|---|
-| 空格或播放按钮 | 播放、暂停，播放结束后再按可重播 |
-| 左右方向键或前后帧按钮 | 暂停并逐帧检查 |
-| 进度条、Home、End | 定位到指定帧、首帧或末帧。帧号从 0 开始 |
-| 倍速与循环 | 0.25×、0.5×、1×、1.5×、2×，可循环 |
-| 拖动下方任一画面、滚轮 | 两幅点云同步旋转、缩放 |
-| R、双击点云或复位按钮 | 重置两个视角 |
-
-可以在文件地址末尾追加 `#48`，让播放器从序号 48 开始。输出中的播放器显示采样序号，播放节奏由实际时间戳决定。切换到其他浏览器标签时会自动暂停。
-
-## 生成其他回放
-
-在项目根目录执行。现有 `lerobot-cuda` 环境已包含所需的 NumPy、Pillow 和 PyArrow。独立安装时使用 Python 3.10+ 和 [requirements.txt](requirements.txt)。生成器复用 [paint/frames.py](../paint/frames.py)，请保留两个同级目录。生成后打开 HTML 不需要 Python 环境。
-
-~~~bash
+```bash
 conda activate lerobot-cuda
 cd /home/mecx/songling
-REC=data/runs/episode_0c2adcb80826441f86a57eda28efd0d5
+python -m visual
+```
 
-python -m visual --recording "$REC" --output visual/outputs/my_replay.html --open
-~~~
+默认地址为 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)。页面按归档元数据修改时间从新到旧排序。顶部可选择 **真机推理 / 遥操作录制 → 任务 → 轨迹**。按空格播放，切换轨迹后重新按空格。终端按 Ctrl+C 关闭服务。录制新轨迹后重启服务以刷新目录。
 
-将 `REC` 换成对应的 `piper-raw-v3` 录制目录。保留其中的 `metadata.json`、`calibration.json`、`frames.parquet`、`rgb/`、`depth/`、`point_cloud/` 和 `vector_distance/`。命令不打开相机、CAN 或机械臂。`--open` 仅在生成完毕后调起浏览器，可省略。
+- 页面只按需请求当前帧和少量后续帧。服务仅监听本机回环地址，端口冲突时可用 `python -m visual --port 0` 自动选端口。加 `--no-open` 可以只打印地址。
+- 默认索引 `data/runs/` 和 `data/inference/` 下的 `task_*/episode_*/` 及早期 `episode_*/`。可用 `--runs-root`、`--inference-root` 指定其他根目录。未完成的推理、嵌套探针和仅含诊断日志的目录不进入列表。
+- 本机可直接打开[第 3 轮推理回放](outputs/inference_pick_place_000003.html)和[原有 30 秒录制回放](outputs/replay.html)。后者保留了旧版界面。数据和生成的 HTML 均由 Git 忽略。
 
-对已经导出的 PiPER v0.3 LeRobot 数据集，指定含 `meta/piper.json` 和 `data/` 的根目录。每次选择一条轨迹，序号从 0 开始，播放器会保留与原始帧号的对应关系。
+## 查看指定片段
 
-~~~bash
+```bash
+python -m visual --serve --inference data/inference/task_000_pick_place/episode_000003
+python -m visual --serve --recording data/runs/task_000_pick_place/episode_000001 --start 12 --stop 55
+```
+
+`--start` 含起始帧，`--stop` 不含结束帧。第二条命令读取第 12～54 帧。在页面地址末尾加 `#48` 后打开可从第 48 帧开始。序号从零开始。
+
+| 操作 | 效果 |
+|---|---|
+| 空格或播放按钮 | 播放、暂停，结束后再次播放 |
+| ← / →、Home / End | 暂停并逐帧检查、跳到首帧或末帧 |
+| 拖动进度条、点击右侧曲线 | 按时间定位，并暂停 |
+| 单击 J1～J6 或夹爪所在行 | 切换实测值与目标值的全段对照曲线 |
+| 倍速、循环 | 支持 0.25×、0.5×、1×、1.5×、2× |
+| 拖动下方任一画面、滚轮 | 两幅点云联动旋转、缩放 |
+| R、双击点云或重置视角按钮 | 仅重置点云视角 |
+
+切换浏览器标签页时自动暂停。进度条按归档阶段分色，推理可看到准备、推理、暂停、停止、正常结束等实际出现的阶段。右上角显示整轮结果，故障原因来自归档中的 `motion_lock_reason`。帧率较低时播放会按时间跳到对应帧，逐帧检查请使用方向键。
+
+## 数据如何对齐
+
+| 画面或数值 | 数据来源 |
+|---|---|
+| RGB、RGB-D | 同一采样行的彩色图和 Z16。用深度比例、内参和 `T_C_D` 投到 RGB 坐标，保留最近的有效深度，空洞显示黑色。`--near`、`--far` 控制色标范围，单位为米 |
+| 点云 | 左下为 P02 基座系 XYZ，颜色表示高度。录制读取原有 512 或 2048 点，推理使用归档深度和匹配标定在 CPU 上重建 |
+| 矢量点云 | 右下从同帧 `state[12:15]` 指向各采样点，颜色表示距离。红点 G 为抓取中心，诊断标定时显示控制器末端 E |
+| 实测、目标 | `state[0:6]` 与 `state[21]` 换算为度和毫米。录制目标取有效的 `target_q` 与 `target_width_m`，推理目标取归档中有效的已下发 `action`，缺失值显示为横线 |
+| 时间 | 录制取 `frame_timestamp_ns`，缺失时取 `planned_ns`。推理取 `planned_ns`，保持采样间隔。状态和动作按同一归档行对照，动作可能在观测后才下发 |
+
+推理文件未保存点云。程序优先用 `--workspace` 指定的标定，其次用轨迹目录中的 `calibration.json`，最后使用项目内的 `data/runs/v03/workspace.json`。必须与归档的 `calibration_id` 和深度比例相符。标定不匹配时请指定录制当时的文件。点云使用项目内 LeRobot 的 `PointCloudPipeline`，裁剪、体素筛选和最远点采样均采用对应工作区配置。
+
+播放器保留已标记无效的采样行并显示原因。缺图时清空画面，已有状态和动作仍可查看。推理帧有图但状态缺失或有效点不足时，上排照常显示，下排提示原因。导出时发现标定冲突、时间倒退或未标记的文件损坏会停止写入。RGB 和叠加图为 JPEG 预览，定量测量请读取原始文件。
+
+## 导出可离线打开的单文件
+
+指定数据源并省略 `--serve` 即可导出。未指定 `--output` 时会在 `visual/outputs/` 创建新文件，不覆盖已有文件。加 `--open` 可在完成后打开。单文件包含所选的全部数据和播放器，打开时不需要服务器或 Python。长轨迹建议按需播放或分段导出。
+
+```bash
+python -m visual --recording data/runs/task_000_pick_place/episode_000001 \
+    --output visual/outputs/demo_001.html --open
+python -m visual --inference data/inference/task_000_pick_place/episode_000003 \
+    --start 40 --stop 100 --output visual/outputs/trial_003_040_099.html
 python -m visual --dataset /path/to/piper_dataset --episode 0 \
     --output visual/outputs/episode_0000.html
-~~~
+```
 
-**长录制建议分段导出。** 本机 30 秒样例约 61 MiB，HTML 会一次性载入所选片段。以下命令回放第 40 至 99 帧。`--start` 包含起始帧，`--stop` 不含结束帧。参数均相对于当前录制或选中的数据集轨迹。
+PiPER v0.3 LeRobot 数据集使用上面的第三条命令，根目录需有 `meta/piper.json` 和 `data/`。页面保留原始帧号，存在 `action_joint` 列时显示关节目标。
 
-~~~bash
-python -m visual --recording "$REC" --start 40 --stop 100 \
-    --near 0.2 --far 1.0 --output visual/outputs/frames_040_099.html
-~~~
-
-默认写入 `visual/outputs/`，已有文件不会覆盖。若要单帧论文图、PDF、PLY、t-SNE 或 action flow，见 [paint 绘图模块](../paint/README.md)。
-
-## 数据与核验
-
-- 原生 Z16 按深度比例和内参反投影，经 `T_C_D` 投到彩色相机。投影重叠时取最近的有效深度，未覆盖处显示黑色。`--near` 和 `--far` 只控制 RGB-D 色标，单位为米。RGB 与叠加图使用 JPEG 存入播放页，定量测量请使用原始数据。
-- 逐帧检查标定版本、深度像素、点序、矢量方向和距离。页面保存原始 XYZ 及四维矢量字段的 float32 值。四幅图在同一帧解码后一起刷新。主臂目标缺失不影响有效观测回放。
-- 录制中已经标记为无效的观测会在对应时间显示原因，四幅图同时清空。时间回退、损坏的有效帧或标定不一致会终止导出，不会发布半成品。
-- 可用 `python -m pytest -q visual/tests` 运行离线测试。测试覆盖深度遮挡、两种点数、非均匀采样间隔、无效帧、LeRobot 轨迹读取以及错误处理。
+录制和数据集回放的基础依赖见 [requirements.txt](requirements.txt)，数据读取复用 [paint/frames.py](../paint/frames.py)。推理回放与完整测试请使用项目的 [lerobot-cuda 环境](../README.md#cuda)。运行 `python -m pytest -q visual/tests` 可验证两类归档、点云重建、时间轴、单文件导出和本机只读接口。接口测试短暂使用本机随机端口。

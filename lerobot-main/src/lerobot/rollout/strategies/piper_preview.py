@@ -24,6 +24,7 @@ LIVE_STATES = {
     "paused": ("已暂停", "PAUSED", YELLOW),
     "ending": ("正在结束", "ENDING", "#ff9846"),
     "review": ("标记结果", "S / F", "#d5a0ff"),
+    "review_settling": ("复核停稳", "RECHECK", YELLOW),
     "homing": ("正在回位", "HOMING", BLUE),
     "stopping_home": ("中断回位", "STOPPING", "#ff9846"),
     "home_paused": ("回位暂停", "R: HOME", YELLOW),
@@ -185,6 +186,33 @@ def _shortcut_panels(execution=False):
             text = states[active]
         draw.ellipse((16, 19, 24, 27), fill=color)
         draw.text((33, 22), text, color, font, anchor="lm")
+        if active == "ending":
+            notice = (
+                "等待最后一个目标到位并停稳。此时按 R 无效。    P 请求暂停    Q / Esc 退出"
+                if chinese
+                else "Waiting for the last target to settle. R disabled.    P pause    Q / Esc quit"
+            )
+            draw.text((130, 22), notice, YELLOW, font, anchor="lm")
+            bars[active, True] = bars[active, False] = bar
+            continue
+        if active == "review_settling":
+            notice = (
+                "到位标志变化，正在重新确认停稳。恢复后请重新按键，操作不会排队。    Q / Esc 退出"
+                if chinese
+                else "Rechecking arrival. No keys queued. Press again when ready.    Q / Esc quit"
+            )
+            draw.text((130, 22), notice, YELLOW, font, anchor="lm")
+            bars[active, True] = bars[active, False] = bar
+            continue
+        if active == "review":
+            notice = (
+                "S 成功    F 失败    R 跳过标记并回位（计为中止）    Q / Esc 退出"
+                if chinese
+                else "S success    F failure    R skip label and home (aborted)    Q / Esc quit"
+            )
+            draw.text((130, 22), notice, INK, font, anchor="lm")
+            bars[active, True] = bars[active, False] = bar
+            continue
         if active == "home_settling":
             notice = (
                 "正在确认连续停稳 200 ms，恢复就绪后请重新按空格。无需按 R。    Q / Esc 退出"
@@ -250,7 +278,7 @@ def _shortcut_panels(execution=False):
     ]
     if execution:
         entries = [
-            ("Space", "开始或结束本轮" if chinese else "Start / end trial", "/start /end"),
+            ("Space", "开始或正常结束本轮" if chinese else "Start / finish trial", "/start /end"),
             ("P", "暂停或重新推理" if chinese else "Pause / resume", "/pause /resume"),
             ("R", "关节和夹爪回位" if chinese else "Home joints + gripper", "/reset"),
             ("S / F", "标记成功或失败" if chinese else "Mark trial", "/success /failure"),

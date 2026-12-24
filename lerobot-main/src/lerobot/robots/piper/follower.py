@@ -28,6 +28,7 @@ _HOME_WIDTH_TOLERANCE = 0.001
 _STILL_SPEED = 0.03
 _TRACKING_TOLERANCE = math.radians(0.1)
 _STABLE_NS = 200_000_000
+_REVIEW_TIMEOUT_NS = 5_000_000_000
 
 
 class MotionCancelledError(PermissionError):
@@ -138,6 +139,7 @@ class PiperFollower(PiperObserver):
         super().__init__(config)
         self._active = False
         self._cancel: Callable[[], bool] | None = None
+        self._finish_current: Callable[[], bool] | None = None
         self._last_slot = -1
         self._failed = False
         self._tx_lock = threading.Lock()
@@ -146,6 +148,8 @@ class PiperFollower(PiperObserver):
         self._homing = False
         self._home_confirmed = False
         self._configured_once = False
+        self._review_confirmed_ns = 0
+        self._review_wait_ns: int | None = None
         self._stop_frames: list[tuple[int, bytes]] = []
         self._joint_goal: np.ndarray | None = None
         self._goal_tolerance = _TRACKING_TOLERANCE
@@ -175,13 +179,17 @@ class PiperFollower(PiperObserver):
         self.config.require_motion()
         return ControlBus(self.config.interface, offset)
 
-    def _check(self) -> None:
+    def _check(self, *, partial_target: bool = False) -> None:
         self.config.require_motion()
         if not self.is_connected or self._failed or self._cancel is None:
             raise PermissionError("no active P02 control session")
         if self._failure or self.bus.failure:
             raise RuntimeError("P02 observation failure") from (self._failure or self.bus.failure)
-        if self._cancel():
+        # A normal end may finish only the J7 already on the wire. Urgent
+        # cancellation, transport checks and the slot deadline still apply per frame.
+        if self._cancel() and not (
+            partial_target and not self._pause_ns and self._finish_current and self._finish_current()
+        ):
             raise MotionCancelledError("P02 motion revoked")
 
     def configure(self) -> None:
@@ -232,11 +240,17 @@ class PiperFollower(PiperObserver):
             self.bus.send(*frame)
 
     @contextmanager
-    def control(self, cancelled: Callable[[], bool]) -> Iterator[None]:
+    def control(
+        self,
+        cancelled: Callable[[], bool],
+        *,
+        finish_current: Callable[[], bool] | None = None,
+    ) -> Iterator[None]:
         """Revoke local TX on every exit. No home, clear-error, disable or re-enable on teardown."""
         if self._cancel is not None:
             raise RuntimeError("P02 control already active")
         self._cancel = cancelled
+        self._finish_current = finish_current
         try:
             self.configure()
             self._active = True
@@ -249,6 +263,7 @@ class PiperFollower(PiperObserver):
         finally:
             self._active = False
             self._cancel = None
+            self._finish_current = None
 
     def send_action(self, action: dict[str, float]) -> dict[str, float]:
         """Accept exactly one physical J7 per live slot. No interpolation or custom clipping."""
@@ -321,7 +336,7 @@ class PiperFollower(PiperObserver):
             if row.get("submitted_ids"):
                 raise RuntimeError("P02 lost CAN MOVE J during a partial target")
             self._lock_motion("P02 lost CAN MOVE J before target dispatch")
-        self._check()
+        self._check(partial_target=bool(row["submitted_ids"]))
         now = time.monotonic_ns()
         if now >= row["deadline_ns"]:
             raise TimeoutError("P02 slot expired at dispatch")
@@ -369,8 +384,44 @@ class PiperFollower(PiperObserver):
         if self.config.allow_motion and self._stop_frames:
             self._check_idle_status(*self.bus.status())
 
+    def begin_review(self) -> None:
+        """Only after confirm_end has established standstill for this trial."""
+        self._review_confirmed_ns = time.monotonic_ns()
+        self._review_wait_ns = None
+
+    def review_ready(self) -> bool:
+        """Recheck a transient loss of arrival after a confirmed end. Never send a frame."""
+        if not self._configured_once or not self._review_confirmed_ns:
+            self.check_idle()
+            return True
+        now = time.monotonic_ns()
+        status, enabled, arrived_since, control_lost = self.bus.review_status()
+        if not enabled or status[0] != 1 or status[2] != 1 or control_lost > self._review_confirmed_ns:
+            self._lock_motion("lost P02 enable or control mode during review")
+        if status[4] not in (0, 1):
+            self._lock_motion("unexpected P02 arrival status during review")
+        if self._review_wait_ns is None:
+            if status[4] == 0 and arrived_since <= self._review_confirmed_ns:
+                return True
+            self._review_wait_ns = now
+        # One deadline for the whole disturbance, even if the arrival bit toggles.
+        if now - self._review_wait_ns >= _REVIEW_TIMEOUT_NS:
+            self._lock_motion("P02 arrival or standstill unconfirmed for 5 s during review")
+        if status[4] != 0:
+            return False
+        pose, _ = self.stationary_window(
+            self.bus.snapshot(), max(self._review_wait_ns, arrived_since), check_width=True
+        )
+        if pose is None:
+            return False
+        self._review_confirmed_ns = now
+        self._review_wait_ns = None
+        return True
+
     @staticmethod
-    def stationary_window(samples: list[Cycle], since_ns: int = 0) -> tuple[np.ndarray | None, str]:
+    def stationary_window(
+        samples: list[Cycle], since_ns: int = 0, *, check_width: bool = False
+    ) -> tuple[np.ndarray | None, str]:
         """Inspect the newest contiguous 200 ms, entirely after this request."""
         recent: list[Cycle] = []
         for cycle in reversed(samples):
@@ -399,6 +450,10 @@ class PiperFollower(PiperObserver):
             return None, f"J{peak.argmax() + 1} speed {peak.max():.3f} rad/s exceeds 0.030"
         if span.max() > math.degrees(_TRACKING_TOLERANCE):
             return None, f"J{span.argmax() + 1} span {span.max():.3f} deg exceeds 0.100"
+        if check_width:
+            widths = np.array([s.width for s in recent])
+            if not np.isfinite(widths).all() or np.ptp(widths) > 0.0005:
+                return None, "gripper feedback invalid or span exceeds 0.5 mm"
         return angles[0], ""
 
     def home_readiness(self, *, settling: bool) -> HomeReadiness:
@@ -442,6 +497,29 @@ class PiperFollower(PiperObserver):
                 self._motion_pending = False
                 self._pause_ns = 0
 
+    def confirm_end(
+        self,
+        requested_ns: int,
+        finishing_trial: Callable[[], bool],
+        on_wait: Callable[[], None] | None = None,
+    ) -> bool:
+        """Observe the last goal without changing the controller's plan. A pause takes precedence."""
+        if not finishing_trial():
+            return False
+        if not self._motion_pending:
+            # Already paused, or ended before the first target.
+            self.check_idle()
+            return True
+        if not self._wait_still(
+            timeout=2.0, on_wait=on_wait, requested_ns=requested_ns, finishing_trial=finishing_trial
+        ):
+            return False
+        with self._tx_lock:
+            if self._pause_ns or not finishing_trial():
+                return False
+            self._motion_pending = False
+            return True
+
     def _wait_still(
         self,
         *,
@@ -449,14 +527,19 @@ class PiperFollower(PiperObserver):
         angles: np.ndarray | None = None,
         width: float | None = None,
         on_wait: Callable[[], None] | None = None,
-    ) -> None:
+        requested_ns: int | None = None,
+        finishing_trial: Callable[[], bool] | None = None,
+    ) -> bool:
         start = time.monotonic_ns()
+        deadline = (start if requested_ns is None else requested_ns) + timeout * 1e9
         first = None
         last = start
         arrival_since = None
         standby_seen = False
         stopping = angles is None
-        while time.monotonic_ns() - start < timeout * 1e9:
+        while time.monotonic_ns() < deadline:
+            if finishing_trial is not None and not finishing_trial():
+                return False
             if not stopping:
                 self._check()
             if on_wait is not None:
@@ -466,6 +549,8 @@ class PiperFollower(PiperObserver):
             if actual.reason or not enabled:
                 raise RuntimeError("lost P02 feedback or enable")
             if stopping and status[0] == 0:
+                if finishing_trial is not None:
+                    self._lock_motion("P02 entered standby during normal end")
                 # Standby can precede the end of motion. Keep observing, but never
                 # let a later mode change silently restore control in this session.
                 standby_seen = True
@@ -502,11 +587,17 @@ class PiperFollower(PiperObserver):
                     if standby_seen:
                         self._lock_motion("P02 entered standby during stop")
                     if arrival_since is not None and actual.ns - arrival_since >= _STABLE_NS:
-                        return
+                        if time.monotonic_ns() < deadline:
+                            return True
+                        break
                 last = actual.ns
             time.sleep(0.005)
         if standby_seen:
             self._lock_motion("P02 entered standby, stop unconfirmed")
+        if finishing_trial is not None:
+            if not finishing_trial():
+                return False
+            self._lock_motion(f"P02 normal end or controller arrival unconfirmed after {timeout:g} s")
         if stopping:
             self._lock_motion(f"P02 stop or controller arrival unconfirmed after {timeout:g} s")
         self._lock_motion("P02 home position or opening unconfirmed")
@@ -559,4 +650,5 @@ class PiperFollower(PiperObserver):
         self._home_confirmed = False
         self._active = False
         self._cancel = None
+        self._finish_current = None
         super().disconnect()

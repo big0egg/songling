@@ -44,6 +44,7 @@ class PiperStrategy(PiperShadowStrategy):
     execution = True
     on_preflight: Callable[[], None] | None = None
     before_control: Callable[[], bool] | None = None
+    finishing_trial: Callable[[], bool] | None = None
 
     def wait_for_observation(self, ctx: RolloutContext) -> None:
         """Require a new camera and arm sample after warmup or operator input."""
@@ -87,7 +88,10 @@ class PiperStrategy(PiperShadowStrategy):
         robot = ctx.hardware.robot_wrapper.inner
         engine = self._require_engine()
         # Never reuse a pre-home observation for the first RTC step.
-        with robot.control(lambda: ctx.runtime.shutdown_event.is_set() or engine.failed):
+        with robot.control(
+            lambda: ctx.runtime.shutdown_event.is_set() or engine.failed,
+            finish_current=self.finishing_trial,
+        ):
             super().run(ctx)
 
     def _dispatch(self, ctx: RolloutContext, row: dict) -> None:

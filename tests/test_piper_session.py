@@ -667,7 +667,9 @@ def test_revoked_during_observation_keeps_the_consumed_frame(command):
     strategy.run.side_effect = strategy._predict
     assert ctrl.start()
     ctrl._run_motion(Phase.RUNNING)
-    rec.capture.assert_called_once_with(frame, "stopping")
+    rec.capture.assert_called_once_with(
+        frame, "ending" if command == "end" else "stopping"
+    )
     assert not robot.bus.packets
     strategy._engine.get_action.assert_not_called()
 
@@ -691,6 +693,325 @@ def test_pause_never_copies_idle_or_already_recorded_frame(already_saved):
     assert ctrl.start()
     ctrl._run_motion(Phase.RUNNING)
     ctrl.recorder.capture.assert_not_called()
+
+
+def end_one_target(*, home_on_start=False, during_send=False):
+    """Run the live control context with one synthetic policy step and a memory bus."""
+    session, strategy, robot = new_session(home_on_start=home_on_start)
+    ctrl = session.controller
+    if home_on_start:
+        ctrl._prepare_startup()
+        ctrl._step(Phase.STARTUP)
+        assert ctrl.phase == Phase.READY
+        robot.bus.packets.clear()
+
+    send = robot.bus.send
+
+    def submit(key, data):
+        send(key, data)
+        if during_send and key == 0x155:
+            assert ctrl.command("space")
+
+    def predict(ctx):
+        robot.sample.metrics["deadline_ns"] = time.monotonic_ns() + 100_000_000
+        robot.send_action(target())
+        if not during_send:
+            assert ctrl.command("space")
+        assert ctx.runtime.shutdown_event.is_set()
+        with pytest.raises(MotionCancelledError):
+            robot.send_action(target())
+
+    strategy._predict = predict
+    strategy.run.side_effect = strategy._run_policy
+    assert ctrl.command("space")
+    with (
+        patch.object(robot.bus, "send", submit),
+        patch.object(
+            robot,
+            "request_pause",
+            side_effect=AssertionError("normal end requested a pause"),
+        ),
+    ):
+        ctrl._step(Phase.RUNNING)
+    assert ctrl.phase == Phase.ENDING and robot._motion_pending
+    assert [k for k, _ in robot.bus.packets] == [0x151, 0x155, 0x156, 0x157, 0x159]
+    strategy._engine.pause.assert_called()
+    strategy._engine.reset.assert_called()
+    return ctrl, strategy, robot
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "aborted"])
+def test_space_finishes_only_the_current_target_then_requires_manual_r(outcome):
+    ctrl, strategy, robot = end_one_target(home_on_start=True, during_send=True)
+    packets = list(robot.bus.packets)
+    for command in ("space", "reset", "resume", "success", "failure"):
+        assert not ctrl.command(command)
+    status = robot.bus.status
+    arrived = time.monotonic_ns() + 50_000_000
+    robot.bus.status = lambda: (
+        (bytes.fromhex("0100010001000000"), True)
+        if time.monotonic_ns() < arrived
+        else status()
+    )
+    ctrl._step(Phase.ENDING)
+    assert time.monotonic_ns() >= arrived + 200_000_000
+    assert ctrl.phase == Phase.REVIEW and ctrl.pauses == 0
+    assert not robot._motion_pending and not robot._pause_ns
+    assert not ctrl.command("space") and not ctrl.command("toggle")
+    if outcome != "aborted":
+        assert ctrl.command(outcome)
+        ctrl._step(Phase.SAVING)
+        assert ctrl.phase == Phase.HOME_REQUIRED
+        assert not ctrl.command("space")
+    assert robot.bus.packets == packets
+    robot.bus.status = status
+    assert ctrl.reset()
+    ctrl._step(Phase.HOMING)
+    assert ctrl.results == {outcome: 1} and ctrl.phase == Phase.READY
+    assert [k for k, _ in robot.bus.packets[5:]] == [0x151, 0x155, 0x156, 0x157, 0x159]
+    assert strategy.run.call_count == 1
+    assert ctrl.command("space") and ctrl.phase == Phase.RUNNING
+
+
+@pytest.mark.parametrize("command", ["toggle", "blur", "stop"])
+def test_urgent_command_preempts_normal_end(command):
+    ctrl, _, robot = end_one_target()
+    snapshot = robot.bus.snapshot
+    interrupted = threading.Event()
+
+    def feedback():
+        if not interrupted.is_set():
+            interrupted.set()
+            assert ctrl.command(command)
+            assert [k for k, _ in robot.bus.packets[5:]] == [0x150, 0x150]
+        return snapshot()
+
+    robot.bus.snapshot = feedback
+    ctrl._step(Phase.ENDING)
+    assert interrupted.is_set() and robot._motion_pending and robot._pause_ns
+    assert not ctrl.reset() and not ctrl.command("space")
+    if command == "stop":
+        assert ctrl.phase == Phase.EXIT
+        ctrl._work()
+        assert ctrl.stopped and ctrl.results == {"aborted": 1}
+    else:
+        assert ctrl.phase == Phase.PAUSING
+        ctrl._step(Phase.PAUSING)
+        assert ctrl.phase == Phase.PAUSED and ctrl.pauses == 1
+        assert ctrl.command("space")
+        ctrl._step(Phase.ENDING)
+        assert ctrl.phase == Phase.REVIEW
+    assert not robot._motion_pending
+    assert [k for k, _ in robot.bus.packets[5:]] == [0x150, 0x150]
+
+
+@pytest.mark.parametrize("cause", ["shutdown", "engine_failure"])
+def test_normal_end_cannot_override_failure_during_target(cause):
+    session, strategy, robot = new_session()
+    ctrl = session.controller
+    send = robot.bus.send
+
+    def submit(key, data):
+        send(key, data)
+        if key == 0x155:
+            assert ctrl.command("space")
+            if cause == "shutdown":
+                ctrl._global_shutdown.set()
+            else:
+                strategy._engine.failed = True
+
+    strategy._predict = lambda ctx: robot.send_action(target())
+    strategy.run.side_effect = strategy._run_policy
+    assert ctrl.command("space")
+    with (
+        patch.object(robot.bus, "send", submit),
+        patch.object(robot, "request_pause", side_effect=AssertionError),
+        pytest.raises(RuntimeError, match="partial P02 target interrupted"),
+    ):
+        ctrl._step(Phase.RUNNING)
+    assert robot._failed and "sent_action" not in robot.sample.metrics
+    assert [key for key, _ in robot.bus.packets] == [0x151, 0x155]
+
+
+def test_ending_observation_recorded_once_without_repeating_action(tmp_path):
+    import pyarrow.parquet as pq
+    from lerobot.rollout.strategies.piper_recorder import PiperRecorder
+    from test_piper_recorder import sample
+
+    rec = PiperRecorder(tmp_path, {"fps": 10}, capacity=2)
+    try:
+        rec.begin()
+        ctrl, _, robot = end_one_target()
+        ctrl.recorder = rec
+        rec.capture(sample(0), "running")
+        robot.latest = sample(1)
+        ctrl._step(Phase.ENDING)
+        assert ctrl.command("success")
+        ctrl._step(Phase.SAVING)
+        ctrl.stop()
+        ctrl._work()
+    finally:
+        rec.close()
+    rows = pq.read_table(tmp_path / "episode_000001" / "frames.parquet").to_pylist()
+    assert [row["phase"] for row in rows] == ["running", "ending"]
+    assert rows[0]["action_valid"] and rows[1]["image_valid"]
+    assert rows[1]["state"] is not None and not rows[1]["action_valid"]
+    assert rows[1]["action"] is None and rows[1]["action_ns"] is None
+    assert 0x150 not in dict(robot.bus.packets)
+
+
+def test_normal_end_timeout_locks_without_queued_home():
+    ctrl, strategy, robot = end_one_target()
+    robot.bus.status = lambda: (bytes.fromhex("0100010001000000"), True)
+    # Include time already spent leaving the policy loop in the two-second budget.
+    ctrl._end_requested_ns -= 1_900_000_000
+    strategy.on_idle.side_effect = lambda ctx: ctrl.stop()
+    ctrl._work()
+    assert ctrl.phase == Phase.LOCKED and "normal end" in ctrl.lock_reason
+    assert ctrl.results == {"fault": 1}
+    assert not ctrl.reset() and not ctrl.command("space")
+    assert [k for k, _ in robot.bus.packets[5:]] == [0x150, 0x150]
+
+
+@pytest.fixture
+def review_feedback(monkeypatch):
+    """A 200 Hz CAN stream and a separate, slower UI/observation loop."""
+    from lerobot.robots.piper.control_bus import ControlBus
+    from test_piper_follower import frame
+
+    session, strategy, robot = new_session()
+    ctrl = session.controller
+    strategy.on_idle = Mock()
+    now = 1_000_000_000
+    clock = SimpleNamespace(monotonic_ns=lambda: now)
+    monkeypatch.setattr("lerobot.robots.piper.follower.time", clock)
+    monkeypatch.setattr("lerobot.robots.piper.control_bus.time", clock)
+    bus = robot.bus = ControlBus("offline", 0)
+    bus.thread = SimpleNamespace(is_alive=lambda: True)
+    bus.send = Mock(side_effect=AssertionError("unexpected CAN write"))
+
+    def feed(
+        ms, *, status="0100010000000000", enabled=True, speed=0, j6=0, width=0.012
+    ):
+        nonlocal now
+        for _ in range(ms // 5):
+            now += 5_000_000
+            for key in (0x2A1, *range(0x261, 0x267)):
+                data = "00e6001d15400000" if enabled else "00e6001d15000000"
+                message = frame(key, status if key == 0x2A1 else data)
+                message.timestamp = now / 1e9
+                bus._inspect(message)
+            q = np.deg2rad([0, 0, 0, 0, 0, j6])
+            bus.feedback.append(Cycle(now, False, q, width, dq=np.full(6, speed)))
+
+    feed(250)
+    robot._configured_once = True
+    ctrl.phase = Phase.ENDING
+    ctrl.episode = True
+    ctrl._step(Phase.ENDING)
+    assert ctrl.phase == Phase.REVIEW
+    yield ctrl, feed
+    bus.send.assert_not_called()
+    strategy.run.assert_not_called()
+
+
+@pytest.mark.parametrize("labelled", [False, True])
+def test_post_trial_arrival_recheck_returns_to_same_screen(review_feedback, labelled):
+    ctrl, feed = review_feedback
+    if labelled:
+        ctrl.robot.config.home_on_start = True
+        assert ctrl.command("success")
+        ctrl._step(Phase.SAVING)
+    original = ctrl.phase
+    assert original == (Phase.HOME_REQUIRED if labelled else Phase.REVIEW)
+    # A five-millisecond loss is over before the next camera slot.
+    feed(5, status="0100010001000000")
+    feed(95)
+    ctrl._step(original)
+    assert ctrl.phase == Phase.REVIEW_SETTLING
+    assert ctrl._segment_stop.is_set()
+    for key in ("space", "start", "resume", "toggle", "reset", "success", "failure"):
+        assert not ctrl.command(key)
+    feed(195)
+    ctrl._step(ctrl.phase)
+    assert ctrl.phase == Phase.REVIEW_SETTLING
+    feed(5)
+    ctrl._step(ctrl.phase)
+    assert ctrl.phase == original and not ctrl.message
+    assert ctrl._segment_stop.is_set() and ctrl.episode != labelled
+    assert ctrl.results == ({"success": 1} if labelled else {})
+    assert ctrl.reset() and ctrl.phase == Phase.HOMING
+
+
+@pytest.mark.parametrize(
+    "disturbance", [{"speed": 0.031}, {"j6": 0.11}, {"width": 0.0126}]
+)
+def test_review_needs_a_fresh_stationary_window_before_r(review_feedback, disturbance):
+    ctrl, feed = review_feedback
+    assert ctrl.reset()  # The status changes before the worker can start homing.
+    feed(10, status="0100010001000000")
+    ctrl._step(Phase.HOMING)
+    assert ctrl.phase == Phase.REVIEW_SETTLING and ctrl.episode
+    feed(250)
+    feed(5, **disturbance)
+    feed(195)
+    ctrl._step(ctrl.phase)
+    assert ctrl.phase == Phase.REVIEW_SETTLING and not ctrl.reset()
+    feed(10)
+    ctrl._step(ctrl.phase)
+    assert ctrl.phase == Phase.REVIEW and ctrl.episode and not ctrl.results
+    assert ctrl._segment_stop.is_set()
+
+
+@pytest.mark.parametrize(
+    "loss",
+    [
+        {"enabled": False},
+        {"status": "0000010000000000"},
+        {"status": "0100020000000000"},
+        {"status": "0100010002000000"},
+    ],
+)
+def test_review_control_loss_latches_between_ticks(review_feedback, loss):
+    ctrl, feed = review_feedback
+    feed(5, status="0100010001000000")
+    ctrl._step(Phase.REVIEW)
+    feed(5, **loss)
+    feed(250)
+    with pytest.raises(MotionLockedError, match="during review"):
+        ctrl._step(ctrl.phase)
+    assert ctrl.robot._failed
+
+
+def test_review_repeated_arrival_edges_do_not_extend_deadline(review_feedback):
+    ctrl, feed = review_feedback
+    feed(5, status="0100010001000000")
+    ctrl._step(Phase.REVIEW)
+    for _ in range(24):
+        feed(195)
+        feed(5, status="0100010001000000")
+        ctrl._step(ctrl.phase)
+        assert ctrl.phase == Phase.REVIEW_SETTLING
+    feed(200)
+    # Exit on the second tick even if a regression leaves the test clock frozen.
+    ctrl._strategy.on_idle.reset_mock()
+    ctrl._strategy.on_idle.side_effect = lambda ctx: (
+        ctrl.stop() if ctrl._strategy.on_idle.call_count == 2 else None
+    )
+    ctrl._work()
+    assert ctrl.phase == Phase.LOCKED and "5 s" in ctrl.lock_reason
+    assert ctrl.results == {"fault": 1} and ctrl.robot._failed
+    assert not ctrl.reset() and not ctrl.command("resume")
+
+
+def test_quit_during_review_settling_never_starts_motion(review_feedback):
+    ctrl, feed = review_feedback
+    feed(5, status="0100010001000000")
+    ctrl._step(Phase.REVIEW)
+    assert ctrl.phase == Phase.REVIEW_SETTLING
+    ctrl.stop()
+    ctrl._work()
+    assert ctrl.stopped and ctrl.results == {"aborted": 1}
 
 
 def test_pause_while_observation_blocked_and_r_requires_standstill():
@@ -877,7 +1198,8 @@ def test_cuda_archive_interaction(tmp_path, record):
         wait_for(lambda: ctrl.phase == Phase.REVIEW or ctrl.failed, 10)
         assert not ctrl.failed, ctrl.failure_traceback
         assert ctrl.command("success")
-        wait_for(lambda: ctrl.phase == Phase.READY)
+        wait_for(lambda: ctrl.phase == Phase.HOME_REQUIRED)
+        assert [k for k, _ in robot.bus.packets].count(0x150) == 2
     finally:
         if worker is not None:
             ctrl.stop()
@@ -897,7 +1219,7 @@ def test_cuda_archive_interaction(tmp_path, record):
         assert info["outcome"] == "success" and info["pause_count"] == 1
         assert sum(r["action_valid"] for r in saved) == 32
         assert any(r["phase"] == "paused" for r in saved)
-        assert all(r["action"] is None for r in saved if r["phase"] == "paused")
+        assert all(r["action"] is None for r in saved if r["phase"] != "running")
         assert (
             len(saved)
             == info["frame_count"]

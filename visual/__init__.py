@@ -1,1 +1,1 @@
-"""Offline, synchronized PiPER recording playback."""
+"""Synchronized PiPER recording and inference playback."""

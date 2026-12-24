@@ -7,25 +7,23 @@
     el.remove();
     return result;
   }
-  const frames = readJSON("archive"), meta = readJSON("meta");
-  const last = frames.length - 1;
+  const archive = readJSON("archive"), embedded = readJSON("meta");
+  let frames = [], meta, lo, hi, last, source, duration;
+  const labels = {recording:"遥操作录制", inference:"真机推理", dataset:"LeRobot 数据集"};
+  const outcomes = {success:"成功", failure:"失败", aborted:"中止", fault:"故障"};
+  const stages = {
+    recording:["遥操作","#52c9c2"], running:["推理","#55caba"], preparing:["准备","#879cbd"],
+    paused:["暂停","#ffc06a"], stopping:["停止","#ff8d72"], ending:["正常结束","#9f95ff"],
+    gap:["缺帧","#ed6473"], unknown:["未知","#7c91ad"]
+  };
+  const phaseOf = f => f.error ? "gap" : f.phase || "recording";
+  const stage = name => stages[name] || stages.unknown;
   const time = ms => {
     const cs = Math.floor(ms / 10), pad = n => String(n).padStart(2, "0");
     return pad(Math.floor(cs / 6000)) + ":" + pad(Math.floor(cs / 100) % 60) + "." + pad(cs % 100);
   };
-  const originName = {E:"控制器末端 E", G:"抓取中心 G", reference:"存档参考点"}[meta.reference];
-  $("reference").textContent = (meta.status === "diagnostic" ? "诊断录制 · " : "") + originName;
-  $("source").textContent = meta.episode + (meta.dataset === null ? "" : " / episode " + meta.dataset);
-  $("points").textContent = "P02  ·  " + meta.n + " 点";
-  $("near").textContent = meta.near + " m";
-  $("far").textContent = meta.far + " m";
-  $("limit").textContent = meta.maxDistance + " m";
-  $("duration").textContent = time(frames[last].t);
-  $("seek").max = last;
   const stops = ["#9973ff", "#5197ff", "#25d0d4", "#a8ed73", "#ffcf54"];
   $("vectorScale").style.background = "linear-gradient(90deg," + stops.join(",") + ")";
-  $("depthScale").style.background = "linear-gradient(90deg," + meta.palette.join(",") + ")";
-
   function palette(stops) {
     const rgb = stops.map(s => s.match(/[0-9a-f]{2}/gi).map(n => parseInt(n, 16)));
     return Array.from({length:256}, (_, i) => {
@@ -38,7 +36,6 @@
   const lengths = palette(stops), heights = palette(["#4698f7","#43daca","#f2ffff"]);
   const level = x => Math.max(0, Math.min(255, Math.round(255*x)));
   const panels = [$("cloud"), $("vectors")];
-  const {lo, hi} = meta;
   let azimuth, elevation, zoom, data;
   function reset() {
     azimuth = 0.48;
@@ -149,51 +146,152 @@
   reset();
   new ResizeObserver(redraw).observe($("cloud").parentElement);
 
-  // Decode a short lookahead window. Paint the two images and both clouds together.
+  const axes = ["J1", "J2", "J3", "J4", "J5", "J6", "夹爪"];
+  const scaled = (v, j) => v * (j === 6 ? 1000 : 180 / Math.PI);
+  const unit = j => j === 6 ? " mm" : "°";
+  const formatted = (values, j) => values ? scaled(values[j], j).toFixed(2) + unit(j) : "—";
+  let axis = 0;
+  const rows = axes.map((name, j) => {
+    const tr = $("joints").insertRow();
+    const button = document.createElement("button");
+    button.textContent = name;
+    button.title = "查看 " + name + " 全段曲线";
+    tr.insertCell().append(button);
+    tr.insertCell(); tr.insertCell();
+    tr.onclick = () => { axis = j; drawTrace(); };
+    return tr;
+  });
+  function drawTrace() {
+    rows.forEach((row, j) => row.classList.toggle("selected", axis === j));
+    $("axis").textContent = axes[axis] + " 轨迹";
+    let min = Infinity, max = -Infinity;
+    for (const f of frames) for (const values of [f.state, f.action]) {
+      if (!values) continue;
+      const v = scaled(values[axis], axis);
+      min = Math.min(min, v); max = Math.max(max, v);
+    }
+    $("span").textContent = Number.isFinite(min)
+      ? min.toFixed(2) + " ～ " + max.toFixed(2) + unit(axis) + " · 点击曲线定位" : "暂无数据";
+    for (const key of ["action", "state"]) {
+      let path = "", move = true;
+      for (const f of frames) {
+        if (!f[key]) {move = true; continue;}
+        const x = 260 * f.t / duration;
+        const y = max === min ? 42 : 79 - 74*(scaled(f[key][axis], axis)-min)/(max-min);
+        path += (move ? "M" : "L") + x.toFixed(2) + " " + y.toFixed(2);
+        move = false;
+      }
+      $(key+"Line").setAttribute("d", path);
+    }
+  }
+  function telemetry(f) {
+    for (const [j,row] of rows.entries()) {
+      row.cells[1].textContent = formatted(f.state, j);
+      row.cells[2].textContent = formatted(f.action, j);
+    }
+    const [label,color] = stage(f.phase || "recording");
+    $("phase").textContent = label;
+    $("phase").style.color = color;
+    const provenance = {sent:"已下发目标", observed:"主臂实测目标", repaired:"离线修复目标"};
+    $("actionSource").textContent = f.warning || (f.action ? provenance[f.source] || f.source || "存档动作"
+      : meta.kind === "inference" ? "本帧无有效下发记录" : "本帧无有效动作");
+    const x = 260*f.t / duration;
+    $("cursor").setAttribute("x1", x); $("cursor").setAttribute("x2", x);
+  }
+  function timeline() {
+    $("stages").replaceChildren();
+    $("segments").replaceChildren();
+    const seen = new Set();
+    for (let i = 0; i <= last;) {
+      const name = phaseOf(frames[i]), [label,color] = stage(name);
+      let j = i + 1;
+      while (j <= last && phaseOf(frames[j]) === name) j++;
+      const segment = document.createElement("span");
+      const start = 100*frames[i].t/duration;
+      segment.style.left = Math.min(start,99.8) + "%";
+      segment.style.width = (j > last ? 100-start : 100*frames[j].t/duration-start) + "%";
+      segment.style.background = color;
+      $("segments").append(segment);
+      if (!seen.has(name)) {
+        seen.add(name);
+        const legend = document.createElement("span");
+        legend.textContent = label;
+        legend.style.setProperty("--stage",color);
+        $("stages").append(legend);
+      }
+      i = j;
+    }
+    $("seek").max = duration;
+    $("duration").textContent = time(frames[last].t);
+  }
+
+  async function get(url, signal) {
+    const response = await fetch(url, {signal});
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error || "读取轨迹失败");
+    return result;
+  }
   const cache = new Map();
+  let generation = 0, request, pending;
+  function evict(keep) {
+    for (const [i,entry] of cache) if (!keep(i)) {
+      entry.controller.abort();
+      cache.delete(i);
+    }
+  }
   function preload(i) {
-    if (cache.has(i)) return cache.get(i);
-    const f = frames[i];
+    if (cache.has(i)) return cache.get(i).decoded;
+    const controller = new AbortController();
     const decoded = (async () => {
+      const f = frames[i];
       if (f.error) return {error:f.error};
+      const p = embedded ? f : await get("/api/frame/"+source+"/"+i, controller.signal);
       const img = new Image();
-      img.src = "data:image/jpeg;base64," + f.pair;
+      img.src = "data:image/jpeg;base64," + p.pair;
       await img.decode();
-      const bytes = Uint8Array.from(atob(f.points), x => x.charCodeAt(0));
-      return {img, points:new Float32Array(bytes.buffer), origin:f.o};
-    })().catch(() => ({error:"画面解码失败"}));
-    cache.set(i, decoded);
+      if (p.cloudError) return {img,cloudError:p.cloudError};
+      const bytes = Uint8Array.from(atob(p.points), x => x.charCodeAt(0));
+      return {img, points:new Float32Array(bytes.buffer), origin:p.o};
+    })().catch(e => ({error:e.message || "画面解码失败"}));
+    cache.set(i, {controller, decoded});
     return decoded;
   }
   let wanted = -1, shown = -1, running = false, repeat = false, anchor = 0, anchorTime = 0;
+  function display(i,result) {
+    const f = frames[i];
+    shown = i;
+    data = result.points ? result : null;
+    $("notice").hidden = !result.error;
+    $("notice").textContent = result.error ? "第 " + f.i + " 帧 · " + result.error : "";
+    $("cloudNotice").hidden = !result.cloudError;
+    $("cloudNotice").textContent = result.cloudError ? "点云不可用 · " + result.cloudError : "";
+    [$("rgb"),$("rgbd")].forEach((canvas,n) => {
+      const ctx = canvas.getContext("2d");
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      if (!result.img) return;
+      const w = result.img.width/2, h = result.img.height;
+      if (canvas.width !== w || canvas.height !== h) {canvas.width=w; canvas.height=h;}
+      ctx.drawImage(result.img,n*w,0,w,h,0,0,w,h);
+      $("size").textContent = w + " × " + h;
+    });
+    redraw();
+    telemetry(f);
+    $("clock").textContent = time(f.t);
+    $("seek").value = f.t;
+    $("number").textContent = "帧 " + f.i + " / " + frames[last].i +
+      (f.raw != null && f.raw !== f.i ? " · 原始 " + f.raw : "");
+  }
   function seek(i) {
+    if (!frames.length) return;
     i = Math.max(0, Math.min(last, i));
     if (i === wanted) return;
     wanted = i;
-    for (const key of cache.keys()) if (key<i-1 || key>i+4) cache.delete(key);
-    preload(i).then(result => {
-      if (i !== wanted) return;
-      const f = frames[i];
-      shown = i;
-      data = result.error ? null : result;
-      $("notice").hidden = !!data;
-      $("notice").textContent = data ? "" : "第 " + f.i + " 帧 · " + result.error;
-      [$("rgb"),$("rgbd")].forEach((canvas,n) => {
-        const ctx = canvas.getContext("2d");
-        ctx.clearRect(0,0,canvas.width,canvas.height);
-        if (!data) return;
-        const w = data.img.width/2, h = data.img.height;
-        if (canvas.width !== w || canvas.height !== h) {canvas.width=w; canvas.height=h;}
-        ctx.drawImage(data.img,n*w,0,w,h,0,0,w,h);
-        $("size").textContent = w + " × " + h;
-      });
-      redraw();
-      $("clock").textContent = time(f.t);
-      $("seek").value = i;
-      $("seek").style.setProperty("--at", 100*i/(last || 1)+"%");
-      $("number").textContent = "帧 " + f.i + " / " + frames[last].i +
-        (f.raw != null && f.raw !== f.i ? " · 原始 " + f.raw : "");
-      for (let j=i+1; j<=Math.min(last,i+3); j++) preload(j);
+    evict(key => key >= i-1 && key <= i+4);
+    const task = pending = preload(i);
+    task.then(result => {
+      if (pending !== task || i !== wanted) return;
+      display(i,result);
+      for (let j=i+1; j<=Math.min(last,i+4); j++) preload(j);
     });
   }
   let raf;
@@ -206,17 +304,21 @@
   function tick(now) {
     if (!running) return;
     const target = anchorTime + (now-anchor)*Number($("speed").value);
-    let i = wanted;
-    while (i < last && frames[i+1].t <= target) i++;
-    if (i !== wanted) seek(i);
-    if (shown === last && target >= frames[last].t + 100) {
-      if (!repeat) return pause();
-      seek(0);
-      anchor = now; anchorTime = 0;
+    // Never supersede a pending decode on every tick when rendering is slower than playback.
+    if (shown === wanted) {
+      let i = wanted;
+      while (i < last && frames[i+1].t <= target) i++;
+      if (i !== wanted) seek(i);
+      if (shown === last && target >= frames[last].t + 100) {
+        if (!repeat) return pause();
+        seek(0);
+        anchor = now; anchorTime = 0;
+      }
     }
     raf = requestAnimationFrame(tick);
   }
   function toggle() {
+    if (!frames.length) return;
     if (running) return pause();
     if (wanted === last) seek(0);
     running = true;
@@ -233,16 +335,112 @@
     repeat = !repeat;
     $("loop").setAttribute("aria-pressed",String(repeat));
   };
-  $("speed").onchange = () => {anchor = performance.now(); anchorTime = frames[wanted].t;};
-  $("seek").oninput = e => jump(Number(e.target.value));
+  $("speed").onchange = () => {
+    if (wanted >= 0) {anchor = performance.now(); anchorTime = frames[wanted].t;}
+    $("speed").blur();
+  };
+  function locate(ms) {
+    if (!frames.length) return;
+    let i = 0;
+    while (i < last && frames[i+1].t <= ms) i++;
+    jump(i);
+    $("seek").value = frames[i].t;
+  }
+  $("seek").oninput = e => locate(Number(e.target.value));
+  $("trace").onclick = e => {
+    const rect = $("trace").getBoundingClientRect();
+    locate(duration * (e.clientX - rect.left) / rect.width);
+  };
   document.addEventListener("keydown", e => {
     if (e.target.tagName === "SELECT" || e.altKey || e.ctrlKey || e.metaKey) return;
     const cmd = {Space:toggle, ArrowLeft:() => jump(wanted-1), ArrowRight:() => jump(wanted+1),
                  Home:() => jump(0), End:() => jump(last), KeyR:reset}[e.code];
-    if (cmd) { e.preventDefault(); cmd(); }
+    if (cmd) { e.preventDefault(); if (!e.repeat || e.code !== "Space") cmd(); }
   });
   document.addEventListener("visibilitychange", () => {if (document.hidden) pause();});
-  const requested = Number(location.hash.slice(1));
-  const initial = frames.findIndex(f => f.i === requested);
-  seek(initial < 0 ? 0 : initial);
+
+  function setup(info, index) {
+    meta = info;
+    frames = index;
+    last = frames.length - 1;
+    duration = frames[last].t || 1;
+    ({lo,hi} = meta);
+    const originName = {E:"控制器末端 E", G:"抓取中心 G", reference:"存档参考点"}[meta.reference];
+    $("reference").textContent = (meta.status === "diagnostic" ? "诊断 · " : "") + originName;
+    $("source").hidden = !embedded;
+    $("source").textContent = labels[meta.kind] + " / " + meta.episode +
+      (meta.dataset == null ? "" : " / episode " + meta.dataset);
+    $("result").textContent = outcomes[meta.outcome] || "未标记";
+    $("result").dataset.outcome = meta.outcome || "";
+    $("points").textContent = (meta.kind === "inference" ? "重建" : "存档") + " · " + meta.n + " 点";
+    $("summary").textContent = meta.count + " 帧 · " + meta.gaps + " 帧缺图" +
+      (meta.kind === "inference" ? " · " + meta.pauses + " 次暂停" : "") +
+      (meta.missing ? " · 缺 " + meta.missing + " 时隙" : "");
+    $("actionLabel").textContent = meta.kind === "inference" ? "已下发" : "目标";
+    $("reason").hidden = !meta.reason;
+    $("reason").textContent = meta.reason || "";
+    $("near").textContent = meta.near + " m";
+    $("far").textContent = meta.far + " m";
+    $("limit").textContent = meta.maxDistance + " m";
+    $("depthScale").style.background = "linear-gradient(90deg," + meta.palette.join(",") + ")";
+    timeline();
+    drawTrace();
+    const requested = Number(location.hash.slice(1));
+    const initial = frames.findIndex(f => f.i === requested);
+    seek(initial < 0 ? 0 : initial);
+  }
+  function error(e) {
+    $("notice").hidden = false;
+    $("notice").textContent = "无法读取 · " + e.message;
+  }
+  async function load() {
+    pause();
+    const version = ++generation;
+    if (request) request.abort();
+    request = new AbortController();
+    pending = null;
+    evict(() => false);
+    frames = [];
+    shown = wanted = -1;
+    source = $("episode").value;
+    $("notice").hidden = false;
+    $("notice").textContent = "正在读取轨迹…";
+    $("cloudNotice").hidden = $("reason").hidden = true;
+    for (const id of ["result","clock","duration","number","phase","actionSource","summary","reference"]) {
+      $(id).textContent = "";
+    }
+    $("seek").value = 0;
+    $("segments").replaceChildren();
+    $("stages").replaceChildren();
+    for (const row of rows) row.cells[1].textContent = row.cells[2].textContent = "—";
+    drawTrace();
+    try {
+      const record = await get("/api/episode/" + source, request.signal);
+      if (version === generation) setup(record.meta, record.frames);
+    } catch(e) { if (version === generation) error(e); }
+  }
+  async function library() {
+    const items = await get("/api/catalog");
+    function options(id, pairs) {
+      $(id).replaceChildren(...pairs.map(([value,text]) => new Option(text, value)));
+    }
+    const byKind = () => items.filter(x => x.kind === $("kind").value);
+    function episodes() {
+      options("episode",byKind().filter(x => x.task === $("task").value)
+        .map(x => [x.id, x.episode + " · " + (outcomes[x.outcome] || "未标记")]));
+      load();
+    }
+    function tasks() {
+      options("task", [...new Set(byKind().map(x => x.task))].map(t => [t,t]));
+      episodes();
+    }
+    options("kind", [...new Set(items.map(x => x.kind))].map(k => [k,labels[k]]));
+    $("library").hidden = false;
+    $("kind").onchange = () => { $("kind").blur(); tasks(); };
+    $("task").onchange = () => { $("task").blur(); episodes(); };
+    $("episode").onchange = () => { $("episode").blur(); load(); };
+    tasks();
+  }
+  if (embedded) setup(embedded, archive);
+  else library().catch(error);
 })();

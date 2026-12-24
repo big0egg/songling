@@ -27,6 +27,8 @@ class ControlBus:
         self._stop = threading.Event()
         self._status = b""
         self._status_ns = 0
+        self._arrived_since_ns = 0
+        self._control_lost_ns = 0
         self._motors: dict[int, tuple[int, bool]] = {}
         self.failure: Exception | None = None
         self.counters = None
@@ -118,11 +120,20 @@ class ControlBus:
             if key == 0x2A1:
                 if data[0] not in (0, 1) or data[1] or data[3] or any(data[6:]):
                     raise RuntimeError(f"P02 controller fault or unexpected mode: {data.hex()}")
+                # The camera loop can miss several status transitions between two observations.
+                if data[0] != 1 or data[2] != 1 or data[4] not in (0, 1):
+                    self._control_lost_ns = ns
+                if data[4] != 0:
+                    self._arrived_since_ns = 0
+                elif not self._arrived_since_ns or ns - self._status_ns > 50_000_000:
+                    self._arrived_since_ns = ns
                 self._status_ns, self._status = ns, data
             else:
                 # FOC byte bit 6 is enable. All other bits report a drive fault.
                 if data[5] & ~0x40:
                     raise RuntimeError(f"P02 motor fault {key:#x}: {data.hex()}")
+                if not data[5] & 0x40:
+                    self._control_lost_ns = ns
                 self._motors[key] = (ns, bool(data[5] & 0x40))
 
     def _frames(self) -> Iterator[can.Message]:
@@ -155,15 +166,21 @@ class ControlBus:
         return samples
 
     def status(self, *, since: int = 0) -> tuple[bytes, bool]:
+        status, enabled, _, _ = self.review_status(since=since)
+        return status, enabled
+
+    def review_status(self, *, since: int = 0) -> tuple[bytes, bool, int, int]:
+        """Read current status and the start of arrival and last control loss in one snapshot."""
         self._check_reader()
         with self._lock:
             status = self._status
+            arrived_since, control_lost = self._arrived_since_ns, self._control_lost_ns
             stamps = [self._status_ns, *(ns for ns, _ in self._motors.values())]
             enabled = all(flag for _, flag in self._motors.values())
         now = time.monotonic_ns()
         if len(stamps) != 7 or min(stamps) <= now - 100_000_000 or max(stamps) > now + 1_000_000:
             raise RuntimeError("stale or incomplete P02 status")
-        return status, enabled and min(stamps) > since
+        return status, enabled and min(stamps) > since, arrived_since, control_lost
 
     def send(self, key: int, data: bytes) -> None:
         self._check_reader()

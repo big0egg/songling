@@ -31,6 +31,7 @@ class Phase(StrEnum):
     PAUSED = "paused"
     ENDING = "ending"
     REVIEW = "review"
+    REVIEW_SETTLING = "review_settling"
     HOMING = "homing"
     STOPPING_HOME = "stopping_home"
     HOME_PAUSED = "home_paused"
@@ -71,9 +72,12 @@ class PiperSession(RolloutController):
         self.started = 0.0
         self.results: Counter[str] = Counter()
         self._result = None
+        self._end_requested_ns = 0
+        self._review_phase: Phase | None = None
         self._segment_stop.set()
         self._strategy.log.on_row = self._record_step
         self._strategy.on_preflight = self._record_preflight
+        self._strategy.finishing_trial = self._finishing_trial
 
     def _open_writer(self) -> None:
         cfg = self._ctx.runtime.cfg
@@ -149,6 +153,15 @@ class PiperSession(RolloutController):
             self._strategy_failure_traceback = traceback.format_exc()
             self._stop_requested.set()
 
+    def _finishing_trial(self) -> bool:
+        # Also read inside the driver's TX lock. Never acquire _control_lock here.
+        return (
+            self.phase == Phase.ENDING
+            and not self._global_shutdown.is_set()
+            and not self._stop_requested.is_set()
+            and not self.failed
+        )
+
     def command(self, name: str) -> bool:
         """Apply only to the present state. Never enqueue a deferred start, resume or home."""
         with self._control_lock:
@@ -167,7 +180,7 @@ class PiperSession(RolloutController):
                 return True
             if state == Phase.HOME_REQUIRED and name not in ("stop", "reset"):
                 return False
-            if state == Phase.HOME_SETTLING and name != "stop":
+            if state in (Phase.HOME_SETTLING, Phase.REVIEW_SETTLING) and name != "stop":
                 return False
             self.message = ""
             if name == "stop":
@@ -180,10 +193,13 @@ class PiperSession(RolloutController):
                 name = "start" if state == Phase.READY else "end"
             if name == "toggle":
                 name = "resume" if state == Phase.PAUSED else "pause"
-            if name == "pause" and state in (Phase.RUNNING, *_HOME_PHASES):
-                self._revoke(Phase.PAUSING if state == Phase.RUNNING else Phase.STOPPING_HOME)
+            if name == "pause" and state in (Phase.RUNNING, Phase.ENDING, *_HOME_PHASES):
+                self._revoke(Phase.STOPPING_HOME if state in _HOME_PHASES else Phase.PAUSING)
             elif name == "end" and state in (Phase.RUNNING, Phase.PAUSED):
-                self._revoke(Phase.ENDING)
+                # Stop the RTC segment, leaving the controller's last goal intact.
+                self._end_requested_ns = time.monotonic_ns()
+                self.phase = Phase.ENDING
+                self._segment_stop.set()
             elif name in ("success", "failure") and state == Phase.REVIEW:
                 self._result = name
                 self.phase = Phase.SAVING
@@ -299,7 +315,9 @@ class PiperSession(RolloutController):
                 # Preserve a slot consumed during cancellation, but never an idle
                 # sample or a newer packet still in the camera queue.
                 if self.robot.sample is not previous:
-                    self._record_observation(self.robot.sample, "stopping")
+                    self._record_observation(
+                        self.robot.sample, "ending" if self._finishing_trial() else "stopping"
+                    )
             else:
                 self.command("end")  # An explicit finite duration uses the same stop protocol.
         except MotionCancelledError:
@@ -310,19 +328,47 @@ class PiperSession(RolloutController):
             self._running.clear()
 
     def _settle(self, phase: Phase) -> None:
-        self.robot.confirm_pause(lambda: self._record_observation(self.robot.latest, "stopping"))
+        def record_feedback() -> None:
+            self._record_observation(self.robot.latest, "ending" if phase == Phase.ENDING else "stopping")
+
         self._ctx.policy.inference.pause()
         self._strategy.reset_control_state()
+        if phase == Phase.ENDING:
+            if not self.robot.confirm_end(self._end_requested_ns, self._finishing_trial, record_feedback):
+                return  # An urgent request took over. Its own stop must be confirmed separately.
+        else:
+            self.robot.confirm_pause(record_feedback)
         if phase == Phase.STOPPING_HOME:
             target = Phase.HOME_PAUSED
         elif not self.episode:
             target = Phase.READY
         elif phase == Phase.ENDING:
+            self.robot.begin_review()
+            self._review_phase = Phase.REVIEW
             target = Phase.REVIEW
         else:
             self.pauses += 1
             target = Phase.PAUSED
         self._transition(phase, target)
+
+    def _review_ready(self, phase: Phase) -> bool:
+        """Discard a motion request if arrival changed since the last idle tick."""
+        ready = self.robot.review_ready()
+        with self._control_lock:
+            if self.phase != phase or self._stop_requested.is_set() or self._global_shutdown.is_set():
+                return False
+            if not ready:
+                self._segment_stop.set()
+                self.phase = Phase.REVIEW_SETTLING
+                self.message = "Rechecking arrival and standstill. No motion requests are queued."
+                return False
+            if phase == Phase.REVIEW_SETTLING:
+                assert self._review_phase is not None
+                self.phase = self._review_phase
+                self.message = ""
+            elif phase in (Phase.RUNNING, Phase.HOMING):
+                self._review_phase = None
+            return True
 
     def _lock_motion(self, reason: str) -> None:
         """Finish the trial and keep observation alive. No transition back to motion."""
@@ -338,6 +384,13 @@ class PiperSession(RolloutController):
         self._finish("fault")
 
     def _step(self, phase: Phase) -> None:
+        # Recheck before closing an unlabelled trial or granting a new control segment.
+        if (
+            self._review_phase is not None
+            and phase in (Phase.RUNNING, Phase.HOMING)
+            and not self._review_ready(phase)
+        ):
+            return
         if phase in _HOME_PHASES:
             self._prepare_home(phase)
         elif phase == Phase.RUNNING:
@@ -347,11 +400,15 @@ class PiperSession(RolloutController):
         elif phase == Phase.SAVING:
             self._finish(self._result)
             self._result = None
-            self._transition(phase, Phase.READY)
+            self._review_phase = Phase.HOME_REQUIRED if self.robot.config.home_on_start else Phase.READY
+            self._transition(phase, self._review_phase)
         else:
             self._strategy.on_idle(self._ctx)
             if phase == Phase.LOCKED:
                 self.message = f"{self.lock_reason} | {self.robot.monitor_status()}"
+                return
+            if phase in (self._review_phase, Phase.REVIEW_SETTLING):
+                self._review_ready(phase)
                 return
             if phase in (Phase.READY, Phase.HOME_SETTLING) and self.robot.config.home_on_start:
                 self._home_ready(phase)

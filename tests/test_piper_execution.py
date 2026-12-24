@@ -96,6 +96,9 @@ class MemoryBus:
     def status(self, *, since=0):
         return bytes.fromhex("0100010000000000"), True
 
+    def review_status(self):
+        return *self.status(), 0, 0
+
     def snapshot(self):
         return [
             Cycle(time.monotonic_ns(), False, np.array(self.state[:6]), self.state[21])
