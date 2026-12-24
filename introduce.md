@@ -91,27 +91,34 @@ python -m lerobot.scripts.piper_replay --task_id 0 --export
 
 默认留出 `episode_000002` 验证，其余示教用于训练。两侧各需至少一个连续 16 帧的窗口。更换验证轨迹用 `--val-recordings episode_000005`。
 
+**相对关节角实验**复用现有导出数据，无需重新录制或导出。每个动作窗口的 16 步关节目标都减去窗口起始帧的实测 J1–J6，夹爪保持绝对开度。训练脚本仅用训练窗口重新计算关节偏移的均值和标准差。
+
 ```bash
-RUN=outputs/pick_place-D-J7-single
+RUN=outputs/pick_place-D-J7-REL-seed42
 python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joint \
-  --device cuda --batch-size 80 --seed 42 --wandb-mode disabled --output "$RUN"
+  --joint-mode relative --device cuda --batch-size 80 --seed 42 \
+  --wandb-mode online --output "$RUN"
 ```
 
-默认训练 25,000 步，每 1,000 步验证，每 5,000 步保存断点。新实验的 `RUN` 路径必须尚未创建。录制和导出用 `--task_id`，训练用 `--task-id`。
+单组和消融实验默认每个模型训练 **50,000 步，每 5,000 步验证并滚动覆盖完整断点 `latest.pt`**，等价于 `--steps 50000 --val-every 5000 --save-every 5000`。验证集 `val/action_mse` 创新低时另外更新 `best_ema/`。训练结束或按 `--stop-after` 计划暂停也会保存完整断点。新实验的 `RUN` 目录必须尚未创建。只记录本地指标可改用 `--wandb-mode disabled`。
+
+**绝对关节角对照**用 `--joint-mode absolute`（省略时默认）并换一个输出目录。旧权重按绝对模式加载。两种模式的权重、断点和归一化统计量不能混用，相对模式要重新训练。跨模式比较使用还原后的关节角误差、TCP 误差和 Jerk，归一化 MSE 仅用于同一运行内选优。
 
 | 目的 | 操作 |
 |---|---|
-| 查看指标 | 读 `$RUN/metrics.jsonl` 和 `validation-*.png` |
-| 断点续训 | 保持原目录和训练参数，原命令追加 `--resume`，从 `latest.pt` 继续 |
+| 查看指标 | 读 `$RUN/metrics.jsonl`、`validation-*.png` 和 `joint-jerk-*.png`。W&B 对应 `val/predictions` 和 `val/joint_jerk` |
+| 断点续训 | 保持原目录、关节模式、总步数和验证间隔等参数，原命令追加 `--resume`。恢复旧实验时按其 `run.json` 显式指定 `--steps`、`--val-every` |
 | 离线评估 | `python scripts/eval_flowdp3.py "$RUN/latest.pt" --device cuda` |
 | 送回推理机 | 将 `$RUN/run.json` 和完整的 `$RUN/best_ema/` 一起复制到笔记本的同名目录 |
+
+J7 验证在每个窗口的前 8 步绝对关节角上独立计算三阶差分，按动作采样频率换算成 °/s³。图中对照示教和预测的均方根值，不含夹爪、RTC 切换或机械臂反馈。
 
 <a id="四组点云消融"></a>
 
 <details>
 <summary>可选实验 · 四组点云消融与末端动作</summary>
 
-A、C 使用基座系 XYZ，B、D 使用相对夹爪中心的位移与距离。A、B 使用 PointNet++，C、D 使用关系编码器。单独训练末端动作 E10 时将 `--action-key` 改为 `action_ee`，另选输出目录。
+A、C 使用基座系 XYZ，B、D 使用相对夹爪中心的位移与距离。A、B 使用 PointNet++，C、D 使用关系编码器。以下为绝对 J7 对照。相对实验给训练命令加 `--joint-mode relative`，汇总目录改为 `outputs/ablation/pick_place/J7-REL`。末端动作 E10 用 `--action-key action_ee`，不支持相对关节模式。
 
 ```bash
 python scripts/train_ablation.py --task-id 0 --groups A B C D \
@@ -127,7 +134,7 @@ python scripts/summarize_ablation.py outputs/ablation/pick_place/J7 --groups A B
 
 ### 3.1 选择权重，核对单臂接线
 
-在 NVIDIA 笔记本上选择与当前标定匹配的 D/J7 权重。下方使用本机已有的训练结果。使用第 2 节新训练的模型时，把 `RUN` 换成传回的目录，例如 `outputs/pick_place-D-J7-single`。
+在 NVIDIA 笔记本上选择与当前标定匹配的 D/J7 权重。下方使用本机已有的训练结果。使用第 2 节新训练的模型时，两台机器先同步代码，再把 `RUN` 换成传回的目录，例如 `outputs/pick_place-D-J7-REL-seed42`。推理自动读取权重中的动作模式。相对模型会给整段预测加回起始实测关节角，RTC 用新观测重新计算旧动作块剩余目标的相对量。下发给机械臂的始终是绝对 J7 目标。
 
 ```bash
 cd /home/mecx/songling

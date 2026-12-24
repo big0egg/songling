@@ -18,7 +18,7 @@ from lerobot.optim.ema import WarmupEMAConfig
 from lerobot.policies import FlowDP3Config, get_policy_class, make_pre_post_processors
 from lerobot.processor.piper_geometry.calibration import Workspace
 from torch.utils.data import default_collate
-from wandb_logger import RunLogger
+from wandb_logger import RunLogger, action_label
 
 
 def parse_stride(value: str) -> int | str:
@@ -54,13 +54,19 @@ def arguments(*, sweep=False):
     p.add_argument(
         "--action-key", choices=[ACTION_JOINT, ACTION_EE], default=ACTION_JOINT
     )
+    p.add_argument(
+        "--joint-mode",
+        choices=["absolute", "relative"],
+        default="absolute",
+        help="J7 targets relative to the observed joints at chunk start or absolute (default: %(default)s)",
+    )
     p.add_argument("--full-size", action="store_true")
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
         "--steps",
         type=int,
-        default=25_000,
+        default=50_000,
         help="Updates per model (default: %(default)s)",
     )
     p.add_argument(
@@ -72,7 +78,7 @@ def arguments(*, sweep=False):
     p.add_argument(
         "--val-every",
         type=int,
-        default=1_000,
+        default=5_000,
         help="Validate EMA every N updates (default: %(default)s)",
     )
     p.add_argument(
@@ -104,6 +110,8 @@ def arguments(*, sweep=False):
         help="Stop early without changing the planned schedule",
     )
     a = p.parse_args()
+    if a.joint_mode == "relative" and a.action_key != ACTION_JOINT:
+        p.error("--joint-mode relative requires --action-key action_joint")
     if (
         min(a.steps, a.batch_size, a.val_every, a.save_every) < 1
         or a.val_windows < 0
@@ -168,7 +176,7 @@ def train(a, *, skip_completed=False):
     sampling = sampling_options(params, a)
     if a.full_size:
         params["down_dims"] = [512, 1024, 2048]
-    for key in ("action_key", "ablation"):
+    for key in ("action_key", "ablation", "joint_mode"):
         if key in params and params[key] != getattr(a, key):
             raise ValueError(
                 f"{key} in {a.config} conflicts with the selected training view"
@@ -234,7 +242,7 @@ def train(a, *, skip_completed=False):
         "lr": preset.lr,
         "parameters": sum(p.numel() for p in policy.parameters()),
     }
-    label = "J7" if a.action_key == ACTION_JOINT else "E10"
+    label = action_label(a.action_key, a.joint_mode)
     root = (
         a.output
         or Path("outputs")
@@ -260,6 +268,7 @@ def train(a, *, skip_completed=False):
             normalized = previous | {
                 "sampling": previous_sampling.metadata(),
                 "save_every": a.save_every,
+                "policy": {"joint_mode": "absolute", **previous["policy"]},
             }
             if normalized != run:
                 raise ValueError(
@@ -350,13 +359,24 @@ def train(a, *, skip_completed=False):
             elapsed = time.perf_counter() - begin
             metrics["system/step_seconds"] = elapsed
             metrics["system/windows_per_second"] = a.batch_size / elapsed
-            plot = None
+            plot = jerk_plot = None
             # A planned pause must not give one group extra chances to select a best EMA.
             if step % a.val_every == 0 or step == a.steps:
                 plot = root / f"validation-{step:06d}.png"
+                if a.action_key == ACTION_JOINT:
+                    jerk_plot = root / f"joint-jerk-{step:06d}.png"
                 with ema.average_parameters(policy):
                     metrics.update(
-                        evaluate(policy, pre, post, validation, workspace, run, plot)
+                        evaluate(
+                            policy,
+                            pre,
+                            post,
+                            validation,
+                            workspace,
+                            run,
+                            plot,
+                            jerk_plot,
+                        )
                     )
                     if metrics["val/action_mse"] < best:
                         best = metrics["val/action_mse"]
@@ -380,7 +400,7 @@ def train(a, *, skip_completed=False):
                     logger,
                     best,
                 )
-            logger.log(step, metrics, plot)
+            logger.log(step, metrics, plot, jerk_plot)
         success = True
     finally:
         logger.close(success)

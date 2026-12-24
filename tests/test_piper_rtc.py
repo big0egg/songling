@@ -47,10 +47,14 @@ def frame():
     return {STATE: np.zeros(23, np.float32), DISTANCE: np.zeros((512, 4), np.float32)}
 
 
-def setup_engine(device="cpu"):
+def setup_engine(device="cpu", joint_mode="absolute"):
     config = rtc_config()
     cfg = FlowDP3Config(
-        device=device, down_dims=(8, 16, 32), num_points=512, num_inference_steps=2
+        device=device,
+        joint_mode=joint_mode,
+        down_dims=(8, 16, 32),
+        num_points=512,
+        num_inference_steps=2,
     )
     policy = get_policy_class("flowdp3")(cfg).eval().to(device)
     cfg.rtc_config = config.rtc
@@ -197,8 +201,9 @@ def test_real_rtc_worker_warmup_and_prefix(device):
 
 
 @pytest.mark.parametrize("delay", [1, 2, 4])
-def test_slot_alignment_and_prefix_across_delays(delay):
-    policy, engine = setup_engine()
+@pytest.mark.parametrize("joint_mode", ["absolute", "relative"])
+def test_slot_alignment_and_prefix_across_delays(delay, joint_mode):
+    policy, engine = setup_engine(joint_mode=joint_mode)
     release = Event()
     started = Event()
     base = time.monotonic_ns() - 15 * PERIOD
@@ -217,7 +222,9 @@ def test_slot_alignment_and_prefix_across_delays(delay):
 
     def tick(i):
         now[0] = base + i * PERIOD
-        return engine.tick(frame(), now[0], now[0])
+        observation = frame()
+        observation[STATE][:] = 2 * (i + 1)
+        return engine.tick(observation, now[0], now[0])
 
     policy.predict_action_chunk = Mock(side_effect=predict)
     engine.start()
@@ -227,19 +234,25 @@ def test_slot_alignment_and_prefix_across_delays(delay):
         wait_for(engine, lambda: engine.action_queue.qsize() == 16)
         for i in range(1, 5 + delay):
             step = tick(i)
-            assert step.action[0] == 2 * (100 + i) + 1
+            anchor = 2 if joint_mode == "relative" else 0
+            assert step.action[0] == 2 * (100 + i) + 1 + anchor
+            assert step.action[6] == 2 * (100 + i) + 1
             if i == 5:
                 assert started.wait(5)
         # The replacement was bound to slot 5 before A5 was consumed.
-        torch.testing.assert_close(
-            draws[1][1][:, 0], torch.arange(105, 111, dtype=torch.float32)
-        )
+        expected = torch.arange(105, 111, dtype=torch.float32)[:, None].repeat(1, 7)
+        if joint_mode == "relative":
+            # q(0) = 2, q(5) = 12, action std = 2. Preserve the absolute gripper.
+            expected[:, :6] -= 5
+        torch.testing.assert_close(draws[1][1], expected)
         now[0] += 50_000_000
         release.set()
         wait_for(engine, lambda: engine._runtime.pending is None)
         step = tick(5 + delay)
         assert step.index == delay and step.refill
-        assert step.action[0] == 2 * (200 + delay) + 1
+        anchor = 12 if joint_mode == "relative" else 0
+        assert step.action[0] == 2 * (200 + delay) + 1 + anchor
+        assert step.action[6] == 2 * (200 + delay) + 1
         assert step.remaining == 15 - delay and len(draws) == 2
         assert engine.dispatch_allowed() is False
     finally:

@@ -29,6 +29,8 @@ _ABLATIONS = {
 @dataclass
 class FlowDP3Config(PreTrainedConfig):
     action_key: str = ACTION_JOINT
+    # Legacy J7 checkpoints store absolute joint targets. The gripper is always absolute.
+    joint_mode: str = "absolute"
     ablation: str = "D"
     num_points: int | None = None
     n_obs_steps: int = 1
@@ -71,6 +73,10 @@ class FlowDP3Config(PreTrainedConfig):
             raise ValueError("invalid flow parameters")
         if self.ablation not in _ABLATIONS or self.action_key not in ACTION_NAMES:
             raise ValueError("expected ablation A/B/C/D and action_joint or action_ee")
+        if self.joint_mode not in ("absolute", "relative"):
+            raise ValueError("joint_mode must be absolute or relative")
+        if self.joint_mode == "relative" and self.action_key != ACTION_JOINT:
+            raise ValueError("relative joint_mode requires action_joint")
         if (self.n_obs_steps, self.horizon, self.n_action_steps) != (1, 16, 8):
             raise ValueError(
                 "FlowDP3 requires n_obs_steps=1, horizon=16 and n_action_steps=8. "

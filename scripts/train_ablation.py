@@ -3,14 +3,14 @@
 from argparse import Namespace
 
 import torch
-from lerobot.common.piper import ACTION_JOINT
 from lerobot.datasets.piper import load_task
 from train_flowdp3 import arguments, train
+from wandb_logger import action_label
 
 
 def train_groups(args):
     task, _ = load_task(args.task_id)
-    label = "J7" if args.action_key == ACTION_JOINT else "E10"
+    label = action_label(args.action_key, args.joint_mode)
     root = args.output / task.name / label
     outputs = {group: root / group / f"seed_{args.seed}" for group in args.groups}
     for output in outputs.values():

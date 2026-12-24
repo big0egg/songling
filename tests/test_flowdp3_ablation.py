@@ -3,6 +3,7 @@
 import json
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -79,7 +80,42 @@ def test_training_schedule_defaults(monkeypatch, sweep):
 
     monkeypatch.setattr(sys, "argv", ["train"])
     args = train_flowdp3.arguments(sweep=sweep)
-    assert (args.steps, args.val_every, args.save_every) == (25_000, 1_000, 5_000)
+    assert (args.steps, args.val_every, args.save_every) == (50_000, 5_000, 5_000)
+    assert args.joint_mode == "absolute"
+    monkeypatch.setattr(
+        sys, "argv", ["train", "--action-key", "action_ee", "--joint-mode", "relative"]
+    )
+    with pytest.raises(SystemExit):
+        train_flowdp3.arguments(sweep=sweep)
+
+
+def test_joint_jerk_is_window_local_in_physical_units(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import eval_flowdp3
+    from wandb_logger import RunLogger
+
+    # q(t) = t^3 degrees gives constant jerk of 6 deg/s³ at any sample rate.
+    fps = 5
+    t = torch.arange(8, dtype=torch.float64) / fps
+    pred = torch.zeros(2, 8, 7, dtype=torch.float64)
+    pred[..., :6] = torch.deg2rad(t**3)[:, None]
+    pred[1, :, :6] += 5
+    pred[:, 1, 6] = 20
+    path = tmp_path / "joint-jerk.png"
+    metrics = eval_flowdp3.plot_joint_jerk(path, pred, torch.zeros_like(pred), fps)
+    assert metrics == pytest.approx(
+        {"val/joint_jerk_rms": 6, "val/joint_jerk_gt_rms": 0, "val/joint_jerk_p95": 6}
+    )
+    assert path.is_file()
+    logger = RunLogger(tmp_path, "disabled", {}, None)
+    logger.run = Mock()
+    wandb = Mock()
+    monkeypatch.setitem(sys.modules, "wandb", wandb)
+    logger.log(5000, metrics, jerk_plot=path)
+    wandb.Image.assert_called_once_with(str(path))
+    logger.run.log.assert_called_once_with(
+        metrics | {"val/joint_jerk": wandb.Image.return_value}, step=5000
+    )
 
 
 def test_validation_between_checkpoints(exported, tmp_path, monkeypatch, single_thread):
@@ -120,7 +156,7 @@ def test_validation_between_checkpoints(exported, tmp_path, monkeypatch, single_
     def evaluate(*args):
         return {"val/action_mse": next(scores)}
 
-    def log(self, step, metrics, plot):
+    def log(self, step, metrics, plot, jerk_plot):
         if plot:
             validations.append(step)
         if step < 5:
@@ -146,7 +182,10 @@ def test_validation_between_checkpoints(exported, tmp_path, monkeypatch, single_
     assert json.loads(evaluation.read_text()) == best
 
 
-@pytest.mark.parametrize("action,label", [("action_joint", "J7"), ("action_ee", "E10")])
+@pytest.mark.parametrize(
+    "action,label",
+    [("action_joint", "J7"), ("action_joint", "J7-REL"), ("action_ee", "E10")],
+)
 def test_sweep_resume_and_summary(
     exported, tmp_path, monkeypatch, single_thread, action, label
 ):
@@ -177,6 +216,9 @@ def test_sweep_resume_and_summary(
         "disabled",
     ]
 
+    if label == "J7-REL":
+        args.extend(["--joint-mode", "relative"])
+
     def run(output, *extra):
         monkeypatch.setattr(sys, "argv", [*args, "--output", str(output), *extra])
         train_ablation.train_groups(train_ablation.arguments(sweep=True))
@@ -191,6 +233,9 @@ def test_sweep_resume_and_summary(
     run(root, "--resume")
     rows = summarize_ablation.summarize(folder, list("ABCD"), 42)
     assert [r["group"] for r in rows] == list("ABCD")
+    assert {r["joint_mode"] for r in rows} == {
+        "relative" if label == "J7-REL" else "absolute"
+    }
     assert all(
         r["final_step"] == r["best_step"] == 2 and r["action"] == action for r in rows
     )
@@ -207,12 +252,19 @@ def test_sweep_resume_and_summary(
     monkeypatch.setattr(sys, "argv", ["eval_flowdp3", str(resumed)])
     eval_flowdp3.main()
     assert resumed.with_suffix(".png").is_file()
+    for path in (
+        resumed.with_suffix(".joint-jerk.png"),
+        resumed.parent / "joint-jerk-000002.png",
+    ):
+        assert path.is_file() == (action == "action_joint")
     with pytest.raises(ValueError, match="settings differ"):
         run(root, "--resume", "--groups", "C", "--batch-size", "2")
     meta = folder / "C/seed_42/run.json"
     legacy_run = json.loads(meta.read_text())
     legacy_run.pop("sampling")
     legacy_run.pop("save_every")
+    if label != "J7-REL":
+        legacy_run["policy"].pop("joint_mode")
     meta.write_text(json.dumps(legacy_run))
     mixed = summarize_ablation.summarize(folder, ["A", "C"], 42)
     assert [row["sampling_stride"] for row in mixed] == [1, 1]
@@ -344,6 +396,7 @@ def test_verified_legacy_resume_preserves_best_ema(
     saved = torch.load(checkpoint, weights_only=True)
     sampling = saved["run"].pop("sampling")
     saved["run"].pop("save_every")
+    saved["run"]["policy"].pop("joint_mode")
     saved["best"] = 0.0  # The existing best export must not depend on a new best score.
     torch.save(saved, checkpoint)
     (root / "run.json").write_text(json.dumps(saved["run"]))
@@ -351,12 +404,16 @@ def test_verified_legacy_resume_preserves_best_ema(
     sidecar.unlink()
     monkeypatch.setattr(sys, "argv", ["eval_flowdp3", str(checkpoint)])
     eval_flowdp3.main()
+    monkeypatch.setattr(sys, "argv", [*args, "--resume", "--joint-mode", "relative"])
+    with pytest.raises(ValueError, match="settings differ"):
+        train_flowdp3.train(train_flowdp3.arguments())
     monkeypatch.setattr(sys, "argv", [*args, "--resume"])
     train_flowdp3.train(train_flowdp3.arguments())
     assert json.loads(sidecar.read_text()) == sampling
     resumed = json.loads((root / "run.json").read_text())
     assert resumed["sampling"] == sampling
     assert resumed["save_every"] == 5_000
+    assert resumed["policy"]["joint_mode"] == "absolute"
 
 
 def test_checkpoint_contract(monkeypatch):

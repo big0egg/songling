@@ -4,6 +4,13 @@ import json
 from pathlib import Path
 
 
+def action_label(action_key: str, joint_mode: str) -> str:
+    """Preserve legacy output paths and give relative J7 its own experiment directory."""
+    if action_key == "action_ee":
+        return "E10"
+    return "J7-REL" if joint_mode == "relative" else "J7"
+
+
 class RunLogger:
     def __init__(self, root: Path, mode: str, config: dict, run_id: str | None):
         self.root = root
@@ -12,7 +19,9 @@ class RunLogger:
             import wandb
 
             policy = config["policy"]
-            label = "J7" if policy["action_key"] == "action_joint" else "E10"
+            label = action_label(
+                policy["action_key"], policy.get("joint_mode", "absolute")
+            )
             name = f"{config['task']}-{policy['ablation']}-{label}-seed{config['seed']}"
             self.run = wandb.init(
                 project="songling-flowdp3",
@@ -35,7 +44,13 @@ class RunLogger:
                 print(f"W&B {self.run.url}", flush=True)
                 (root / "wandb-url.txt").write_text(self.run.url + "\n")
 
-    def log(self, step: int, metrics: dict, plot: Path | None = None) -> None:
+    def log(
+        self,
+        step: int,
+        metrics: dict,
+        plot: Path | None = None,
+        jerk_plot: Path | None = None,
+    ) -> None:
         row = json.dumps({"step": step, **metrics}, allow_nan=False)
         with (self.root / "metrics.jsonl").open("a") as stream:
             print(row, file=stream)
@@ -46,6 +61,8 @@ class RunLogger:
             data = dict(metrics)
             if plot:
                 data["val/predictions"] = wandb.Image(str(plot))
+            if jerk_plot:
+                data["val/joint_jerk"] = wandb.Image(str(jerk_plot))
             self.run.log(data, step=step)
 
     def close(self, success: bool) -> None:

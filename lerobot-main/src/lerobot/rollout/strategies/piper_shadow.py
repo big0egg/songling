@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
-from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, DISTANCE, STATE_NAMES
+from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, DISTANCE, GRIP, STATE_NAMES
 from lerobot.datasets.piper import load_task
 from lerobot.datasets.piper.sampling import ActionSampling, sampling_for_run
 from lerobot.datasets.piper.synchronizer import PERIOD
@@ -51,14 +51,34 @@ def prepare_acceleration(robot, policy, cfg: PiperShadowStrategyConfig) -> None:
     )
 
 
-def _validate_statistics(folder: Path) -> None:
-    """Require matching, finite training statistics even when there is no local dataset."""
+def _validate_statistics(folder: Path, joint_mode: str = "absolute") -> None:
+    """Verify J7 coordinates and normalization before opening any hardware."""
     loaded = []
-    for filename, key in (
-        ("policy_preprocessor.json", "normalizer_processor"),
-        ("policy_postprocessor.json", "unnormalizer_processor"),
+    relative = "relative_actions_processor"
+    absolute = "absolute_actions_processor"
+    for filename, key, conversion in (
+        ("policy_preprocessor.json", "normalizer_processor", relative),
+        ("policy_postprocessor.json", "unnormalizer_processor", absolute),
     ):
         steps = json.loads((folder / filename).read_text())["steps"]
+        # A relative offset sent as an absolute position is a valid-looking but unsafe J7.
+        transforms = [s for s in steps if s["registry_name"] in (relative, absolute)]
+        if joint_mode == "relative":
+            if len(transforms) != 1 or transforms[0]["registry_name"] != conversion:
+                raise ValueError(f"relative J7 requires {conversion}")
+            config = transforms[0]["config"]
+            if config.get("enabled") is not True:
+                raise ValueError(f"disabled J7 conversion: {conversion}")
+            if conversion == relative and (
+                config.get("action_names") != list(ACTION_NAMES[ACTION_JOINT])
+                or config.get("exclude_joints") != list(GRIP)
+            ):
+                raise ValueError("relative J7 must convert q1..q6 and preserve gripper_width")
+            names = [s["registry_name"] for s in steps if s["registry_name"] in (key, conversion)]
+            if names != ([relative, key] if conversion == relative else [key, absolute]):
+                raise ValueError(f"incorrect relative J7 processor order in {filename}")
+        elif transforms:
+            raise ValueError("absolute J7 checkpoint contains relative action processors")
         files = [s.get("state_file") for s in steps if s["registry_name"] == key]
         if len(files) != 1 or not files[0]:
             raise ValueError(f"missing {key} training statistics")
@@ -149,9 +169,10 @@ def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
         raise ValueError("training workspace or point count mismatch")
     if (task.task_id, task.name) != (run["task_id"], run["task"]):
         raise ValueError("task mismatch")
-    if any(getattr(policy, k) != (tuple(v) if isinstance(v, list) else v) for k, v in run["policy"].items()):
+    saved_policy = {"joint_mode": "absolute", **run["policy"]}
+    if any(getattr(policy, k) != (tuple(v) if isinstance(v, list) else v) for k, v in saved_policy.items()):
         raise ValueError("checkpoint policy differs from run.json")
-    _validate_statistics(folder)
+    _validate_statistics(folder, policy.joint_mode)
     if cfg.device != "cuda" or not torch.cuda.is_available():
         raise RuntimeError("PiPER shadow requires a working CUDA device")
     cfg.task = task.description

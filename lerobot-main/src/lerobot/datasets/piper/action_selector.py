@@ -7,7 +7,7 @@ import torch
 from torch import Tensor
 from torch.utils.data import Dataset
 
-from lerobot.common.piper import ACTION_NAMES, CLOUD, DISTANCE, STATE, STATE_NAMES
+from lerobot.common.piper import ACTION_NAMES, CLOUD, DISTANCE, JOINTS, STATE, STATE_NAMES
 from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.policies.flowdp3 import FlowDP3Config
 
@@ -64,6 +64,7 @@ class PiperTrainingView(Dataset):
             meta.fps, config.horizon, target_action_fps=target_action_fps, sampling_stride=sampling_stride
         )
         self.action_key = config.action_key
+        self.joint_mode = config.joint_mode
         self.cloud_key = config.cloud_key
         for name, feature in {
             **config.input_features,
@@ -94,11 +95,16 @@ class PiperTrainingView(Dataset):
         # self.dataset.meta and on disk so both labels remain available for replay.
         self.names = {STATE: STATE, self.cloud_key: self.cloud_key, "action": self.action_key}
         meta.info.features = {dest: meta.features[src] for dest, src in self.names.items()}
+        # Per-frame absolute statistics cannot describe a window-relative label.
         meta.stats = {STATE: meta.stats[STATE], "action": meta.stats[self.action_key]}
+        if self.joint_mode == "relative":
+            del meta.stats["action"]
         self.meta = meta
 
     @property
     def stats(self) -> dict:
+        if self.joint_mode == "relative":
+            raise ValueError("relative J7 statistics require split_windows() and training.fit_stats()")
         return self.meta.stats
 
     def __len__(self) -> int:
@@ -169,8 +175,8 @@ class PiperTrainingView(Dataset):
                 f"train={longest[0]}, validation={longest[1]}"
             )
         return (
-            PiperWindows(data, starts[0], self.sampling.offsets, skipped[0]),
-            PiperWindows(data, starts[1], self.sampling.offsets, skipped[1]),
+            PiperWindows(data, starts[0], self.sampling.offsets, skipped[0], joint_mode=self.joint_mode),
+            PiperWindows(data, starts[1], self.sampling.offsets, skipped[1], joint_mode=self.joint_mode),
         )
 
     def _check_geometry(self, data: dict[str, Tensor]) -> None:
@@ -206,18 +212,29 @@ class PiperWindows(Dataset):
         starts: list[int],
         action_offsets: range = range(16),
         skipped_segments: int = 0,
+        *,
+        joint_mode: str = "absolute",
     ):
         self.data = data
         self.starts = starts
         self.action_offsets = action_offsets
         self.skipped_segments = skipped_segments
+        self.joint_mode = joint_mode
 
     def fit_stats(self) -> dict[str, dict[str, Tensor]]:
         stats = {}
+        starts = torch.tensor(self.starts)
         for key, offsets in ((STATE, range(1)), ("action", self.action_offsets)):
-            rows = (torch.tensor(self.starts)[:, None] + torch.tensor(offsets)).unique()
-            values = self.data[key][rows]
+            rows = starts[:, None] + torch.tensor(offsets)
+            values = self.data[key][rows.unique()]
             stats[key] = {"mean": values.mean(0), "std": values.std(0, correction=0).clamp_min(1e-6)}
+            if key == "action" and self.joint_mode == "relative":
+                # The same target has different offsets in overlapping windows.
+                # Keep the original unique-frame statistics for state and gripper.
+                n = len(JOINTS)
+                delta = self.data[key][rows, :n] - self.data[STATE][starts, None, :n]
+                stats[key]["mean"][:n] = delta.mean((0, 1))
+                stats[key]["std"][:n] = delta.std((0, 1), correction=0).clamp_min(1e-6)
         return stats
 
     def __len__(self) -> int:

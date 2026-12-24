@@ -108,8 +108,53 @@ def plot_actions(path, pred, truth, pos, target_pos, action_fps):
     fig.savefig(path, dpi=115)
 
 
+def plot_joint_jerk(
+    path: Path, pred: torch.Tensor, truth: torch.Tensor, fps: int
+) -> dict[str, float]:
+    """Compare physical J7 targets within each window, before RTC or execution."""
+    from matplotlib.figure import Figure
+
+    # [source, window, time, joint]. Never differentiate across overlapping windows.
+    angles = torch.stack((truth[..., :6], pred[..., :6])).double().rad2deg()
+    jerk = torch.diff(angles, n=3, dim=2) * fps**3
+    squared = jerk.square()
+    per_joint = squared.mean((1, 2)).sqrt().cpu().numpy()
+    per_time = squared.mean((1, 3)).sqrt().cpu().numpy()
+    rms = squared.mean((1, 2, 3)).sqrt()
+    fig = Figure(figsize=(11, 4.2), layout="constrained")
+    left, right = fig.subplots(1, 2)
+    for ax in (left, right):
+        ax.set_axisbelow(True)
+        ax.grid(axis="y", color="#e2e8f0")
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.set_ylabel("RMS jerk (deg/s³)")
+    names = [f"J{i}" for i in range(1, 7)]
+    times = np.arange(jerk.shape[2])
+    for i, (name, color) in enumerate((("Target", "#607fa2"), ("EMA", "#008476"))):
+        left.bar(
+            np.arange(6) + (i - 0.5) * 0.38,
+            per_joint[i],
+            width=0.38,
+            color=color,
+            label=name,
+        )
+        right.plot(times, per_time[i], marker="o", color=color)
+    left.set_xticks(np.arange(6), names)
+    left.margins(y=0.22)
+    left.legend(loc="upper center", ncols=2, frameon=False)
+    right.set_xticks(times, [f"{t}–{t + 3}" for t in times])
+    right.set_xlabel("Four consecutive action indices")
+    fig.suptitle(f"Joint target jerk  /  {fps} Hz  /  {len(pred)} held-out windows")
+    fig.savefig(path, dpi=120)
+    return {
+        "val/joint_jerk_rms": rms[1].item(),
+        "val/joint_jerk_gt_rms": rms[0].item(),
+        "val/joint_jerk_p95": torch.quantile(jerk[1].abs(), 0.95).item(),
+    }
+
+
 @torch.no_grad()
-def evaluate(policy, pre, post, validation, workspace, run, plot):
+def evaluate(policy, pre, post, validation, workspace, run, plot, jerk_plot=None):
     count = min(len(validation), run["val_windows"] or len(validation))
     indices = np.linspace(0, len(validation) - 1, count, dtype=int)
     loader = DataLoader(
@@ -134,9 +179,10 @@ def evaluate(policy, pre, post, validation, workspace, run, plot):
             targets.append(batch["action"][:, :steps].cpu())
     pred, truth = torch.cat(predictions), torch.cat(targets)
     metrics, pos, target_pos = physical_metrics(pred, truth, workspace)
-    plot_actions(
-        plot, pred, truth, pos, target_pos, run["sampling"]["target_action_fps"]
-    )
+    fps = run["sampling"]["target_action_fps"]
+    plot_actions(plot, pred, truth, pos, target_pos, fps)
+    if jerk_plot is not None and pred.shape[-1] == 7:
+        metrics.update(plot_joint_jerk(jerk_plot, pred, truth, fps))
     return metrics | {
         "val/loss": loss_sum / count,
         "val/action_mse": mse_sum / count,
@@ -183,6 +229,7 @@ def main():
         workspace,
         run,
         args.checkpoint.with_suffix(".png"),
+        args.checkpoint.with_suffix(".joint-jerk.png"),
     )
     print(json.dumps(metrics, indent=2, allow_nan=False))
 

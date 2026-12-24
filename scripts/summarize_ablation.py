@@ -38,7 +38,7 @@ def summarize(root: Path, groups: list[str], seed: int) -> list[dict]:
                     run, cfg.horizon, task.directory
                 ).metadata()
     for group, folder, run in zip(groups, folders, runs, strict=True):
-        policy = run["policy"]
+        policy = {"joint_mode": "absolute", **run["policy"]}
         sampling = run.get("sampling", {})
         if policy["ablation"] != group or run["seed"] != seed:
             raise ValueError(f"incorrect group or seed in {folder}")
@@ -64,6 +64,7 @@ def summarize(root: Path, groups: list[str], seed: int) -> list[dict]:
             {
                 "task": run["task"],
                 "action": policy["action_key"],
+                "joint_mode": policy["joint_mode"],
                 "dataset_fps": sampling.get("dataset_fps", ""),
                 "target_action_fps": sampling.get("target_action_fps", ""),
                 "sampling_stride": sampling.get("sampling_stride", ""),

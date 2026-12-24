@@ -9,6 +9,7 @@ import torch
 from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, DISTANCE, STATE
 from lerobot.inference import SyncInferenceEngine
 from lerobot.policies import FlowDP3Config, get_policy_class, make_pre_post_processors
+from lerobot.processor import bind_relative_anchor
 from lerobot.processor.piper_geometry.observation import Observation
 from lerobot.rollout.strategies.piper_shadow import (
     _validate_statistics,
@@ -34,14 +35,21 @@ def test_observation_is_one_current_frame():
         Observation({"planned_ns": 0}).inputs()
 
 
-def test_sync_engine_uses_one_draw_per_eight_steps():
-    cfg = FlowDP3Config(num_points=512, down_dims=(16, 32, 64), num_inference_steps=1)
+@pytest.mark.parametrize("joint_mode", ["absolute", "relative"])
+def test_sync_engine_uses_one_draw_per_eight_steps(joint_mode):
+    cfg = FlowDP3Config(
+        joint_mode=joint_mode,
+        num_points=512,
+        down_dims=(16, 32, 64),
+        num_inference_steps=1,
+    )
     policy = get_policy_class("flowdp3")(cfg).eval()
     stats = {
         key: {"mean": torch.full((n,), 0.1), "std": torch.full((n,), 0.5)}
         for key, n in ((STATE, 23), ("action", 7))
     }
     pre, post = make_pre_post_processors(policy_cfg=cfg, dataset_stats=stats)
+    bind_relative_anchor(policy, pre)
     engine = SyncInferenceEngine(
         policy,
         pre,
@@ -83,6 +91,35 @@ def test_sync_engine_uses_one_draw_per_eight_steps():
         assert policy.last_action_chunk is not old_chunk
     engine.reset()
     assert policy.last_action_chunk is None and not policy.count_queued_actions()
+
+
+def test_relative_checkpoint_validates_conversion_before_hardware(tmp_path):
+    stats = {
+        key: {"mean": torch.zeros(n), "std": torch.ones(n)}
+        for key, n in ((STATE, 23), ("action", 7))
+    }
+    cfg = FlowDP3Config(joint_mode="relative")
+    pre, post = make_pre_post_processors(cfg, dataset_stats=stats)
+    pre.save_pretrained(tmp_path)
+    post.save_pretrained(tmp_path)
+    _validate_statistics(tmp_path, "relative")
+    with pytest.raises(ValueError, match="absolute J7"):
+        _validate_statistics(tmp_path, "absolute")
+    path = tmp_path / "policy_preprocessor.json"
+    obj = json.loads(path.read_text())
+    steps = obj["steps"]
+    steps[-2], steps[-1] = steps[-1], steps[-2]
+    path.write_text(json.dumps(obj))
+    with pytest.raises(ValueError, match="order"):
+        _validate_statistics(tmp_path, "relative")
+    steps[-1]["config"]["exclude_joints"] = []
+    path.write_text(json.dumps(obj))
+    with pytest.raises(ValueError, match="gripper_width"):
+        _validate_statistics(tmp_path, "relative")
+    steps.pop()
+    path.write_text(json.dumps(obj))
+    with pytest.raises(ValueError, match="requires relative_actions_processor"):
+        _validate_statistics(tmp_path, "relative")
 
 
 def test_checkpoint_rejects_mismatched_action_statistics(tmp_path):

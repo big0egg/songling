@@ -6,7 +6,7 @@ import torch
 from lerobot.common.piper import ACTION_EE, ACTION_JOINT, CLOUD, DISTANCE, STATE
 from lerobot.datasets.compute_stats import aggregate_stats, get_feature_stats
 from lerobot.datasets.piper.action_selector import PiperWindows
-from lerobot.policies import FlowDP3Config, get_policy_class
+from lerobot.policies import FlowDP3Config, get_policy_class, make_pre_post_processors
 from lerobot.policies.flowdp3.consistency import consistency_loss
 from safetensors.torch import load_file, save_file
 
@@ -33,6 +33,51 @@ def test_stats_count_each_used_training_frame_once():
     assert train[1][STATE].item() == train[1]["action"][0].item() == 1
     assert train[1]["action"][-1] == 16
     assert not train[1]["action_is_pad"].any()
+
+
+def test_relative_j7_windows_and_saved_processors(tmp_path):
+    with pytest.raises(ValueError, match="action_joint"):
+        FlowDP3Config(action_key=ACTION_EE, joint_mode="relative")
+    with pytest.raises(ValueError, match="joint_mode"):
+        FlowDP3Config(joint_mode="typo")
+    cfg = FlowDP3Config(joint_mode="relative")
+    state = torch.arange(36 * 23).reshape(36, 23).float() / 100
+    actions = torch.arange(36 * 7).reshape(36, 7).float().square() / 10000
+    data = {STATE: state, "action": actions}
+    # Overlapping strided windows have different anchors for the same target.
+    offsets = range(0, 32, 2)
+    rel = PiperWindows(data, [0, 2], offsets, joint_mode="relative")
+    stats = rel.fit_stats()
+    raw = torch.stack([actions[:32:2], actions[2:34:2]])
+    expected = raw.clone()
+    expected[..., :6] -= state[[0, 2], None, :6]
+    absolute = PiperWindows(data, [0, 2], offsets).fit_stats()
+    torch.testing.assert_close(stats[STATE], absolute[STATE])
+    for field, value in (
+        ("mean", expected.mean((0, 1))),
+        ("std", expected.std((0, 1), correction=0)),
+    ):
+        torch.testing.assert_close(stats["action"][field][:6], value[:6])
+        torch.testing.assert_close(
+            stats["action"][field][6], absolute["action"][field][6]
+        )
+    pre, post = make_pre_post_processors(cfg, dataset_stats=stats)
+    pre.save_pretrained(tmp_path)
+    post.save_pretrained(tmp_path)
+    for encode, decode in [
+        (pre, post),
+        make_pre_post_processors(cfg, pretrained_path=tmp_path),
+    ]:
+        batch = torch.utils.data.default_collate([rel[0], rel[1]])
+        encoded = encode(batch)["action"]
+        torch.testing.assert_close(
+            encoded, (expected - stats["action"]["mean"]) / stats["action"]["std"]
+        )
+        torch.testing.assert_close(batch["action"], raw)
+        torch.testing.assert_close(decode(encoded), raw)
+        encode.reset()
+        with pytest.raises(RuntimeError, match="cached"):
+            decode(encoded)
 
 
 @pytest.mark.parametrize("key", [ACTION_JOINT, ACTION_EE])
