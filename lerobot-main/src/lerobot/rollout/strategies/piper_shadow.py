@@ -162,7 +162,7 @@ def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
         not sampling_file.is_file()
         or ActionSampling.from_metadata(json.loads(sampling_file.read_text()), policy.horizon) != sampling
     ):
-        raise ValueError("missing or inconsistent best_ema/sampling.json and run.json")
+        raise ValueError("missing or inconsistent sampling.json and run.json")
     ws = Workspace(json.loads(cfg.robot.workspace.read_text()))
     ws.require_real()
     if ws.profile["calibration_id"] != run["calibration_id"] or ws.geometry.num_points != policy.num_points:

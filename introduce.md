@@ -5,7 +5,7 @@
 | 阶段 | 在哪里运行 | 完成后得到 |
 |---|---|---|
 | [1. 录制](#v03) | NVIDIA 笔记本，双臂示教 | `data/runs/task_000_pick_place/` |
-| [2. 训练](#training) | AMD 训练机，离线导出和训练 | 同一目录下的 `run.json` 和 `best_ema/` |
+| [2. 训练](#training) | AMD 训练机，离线导出和训练 | 最优模型 `best_ema/` 和最近断点 `latest.pt` |
 | [3. 推理](#inference) | NVIDIA 笔记本，仅接 P02 | 预测日志或真机实验记录 |
 
 已有权重可直接从 [第 3 节](#inference) 开始。录制和推理的轨迹都可用 [四画面播放器](visual/README.md) 回放。
@@ -200,7 +200,7 @@ python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joi
 |---|---|
 | 查看指标 | 读 `$RUN/metrics.jsonl`、`validation-*.png` 和 `joint-jerk-*.png`。W&B 对应 `val/predictions` 和 `val/joint_jerk` |
 | 核对旧实验 | 查看 `$RUN/run.json`，恢复旧实验时按原值显式指定 `--steps`、`--val-every` 等参数 |
-| 送回推理机 | 将 `$RUN/run.json` 和完整的 `$RUN/best_ema/` 一起复制到笔记本的同名目录 |
+| 送回推理机 | 同步 `run.json`。用最优模型时带上完整的 `best_ema/`，用最近断点时带上 `latest.pt` 和 `metrics.jsonl`。可同时保留两套。 |
 
 J7 验证在每个窗口的前 8 步绝对关节角上独立计算三阶差分，按动作采样频率换算成 °/s³。图中对照示教和预测的均方根值，不含夹爪、RTC 切换或机械臂反馈。
 
@@ -270,7 +270,8 @@ cd /home/mecx/songling
 conda activate lerobot-cuda
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 RUN=outputs/pick_place-D-J7-seed42-20261223-204259
-ls "$RUN/run.json" "$RUN/best_ema/model.safetensors" "$RUN/best_ema/evaluation.json"
+POLICY="$RUN/best_ema"  # 最优模型。换用最近断点时改成 POLICY="$RUN/latest.pt"
+ls -ld "$RUN/run.json" "$POLICY"
 ip -details -statistics link show dev can0
 ```
 
@@ -278,9 +279,12 @@ ip -details -statistics link show dev can0
 |---|---|
 | `cd`、`conda activate` 后的值 | 分别填 NVIDIA 笔记本的仓库路径和已安装推理依赖的环境名。示例为 `/home/mecx/songling`、`lerobot-cuda`。 |
 | `PYTHONPATH` | 将当前仓库根目录 `$PWD` 加到 Python 搜索路径最前面，保留已有路径。进入仓库后原样执行。 |
-| `RUN` | 填本机已同步的**实验目录**，目录内应同时有 `run.json` 和完整的 `best_ema/`。示例是已有的绝对 J7。相对 J7 示例改填 `RUN=outputs/pick_place-D-J7-REL-seed42`。 |
-| `ls` 后的三个路径 | 用于检查训练配置、权重和最佳验证记录。只需改 `RUN`，保留文件名。复制模型时还要保留 `best_ema/` 内的处理器、归一化统计量及采样配置。 |
+| `RUN` | 填含 `run.json` 的实验目录。相对 J7 示例为 `RUN=outputs/pick_place-D-J7-REL-seed42`。改完 `RUN` 后重新设置 `POLICY`。 |
+| `POLICY="$RUN/best_ema"` | 使用验证集 `val/action_mse` 最低的 EMA。保留完整的 `best_ema/` 目录。 |
+| `POLICY="$RUN/latest.pt"` | 使用最近一次保存的 EMA。首次启动在连接设备前生成 `last_ema/`，后续复用，断点更新后自动重新转换。 |
 | `dev can0`、`-details`、`-statistics` | 填实际接口名，如 `can0` 或 `can1`。后两项显示接口配置与计数。换接口时，预览和执行命令也要加对应的 `--robot.interface=can1`。 |
+
+也可直接填 `POLICY="$RUN/last_ema"`。同目录有 `latest.pt` 时会核对缓存。真机执行要求 `metrics.jsonl` 中有该断点**同一步**的 `val/action_mse`，转换时会写入 `last_ema/evaluation.json`。缺少对应验证记录时仅可预览。跨机器使用已转换的模型只需复制 `run.json` 和完整的 `last_ema/`。
 
 **以下命令仅用于单独连接 P02。** 确认 P01 未接入、没有其他控制程序。接口为 `DOWN` 时执行下方命令。若已开启，确认状态为 `UP`、`ERROR-ACTIVE`、1 Mbit/s，且当前模式不含 `LISTEN-ONLY`。
 
@@ -302,13 +306,13 @@ sudo ip link set dev can0 type can bitrate 1000000 listen-only off &&
 
 ```bash
 lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
-  --policy.path="$RUN/best_ema" --robot.single_arm=true --duration=60
+  --policy.path="$POLICY" --robot.single_arm=true --duration=60
 ```
 
 | 预览参数 | 可填值与默认行为 |
 |---|---|
 | `--config_path` | 两份只预测配置任选其一。`configs/inference/piper_flowdp3_rtc.yaml` 为 Guided RTC（D/J7），[configs/inference/piper_flowdp3.yaml](configs/inference/piper_flowdp3.yaml) 为同步预测（B/J7 或 D/J7）。均要求单帧、2,048 个矢量点、10 Hz。 |
-| `--policy.path` | 填完整的本地 `best_ema/` 目录，例如 `"$RUN/best_ema"`。两份 YAML 预填 `outputs/pick_place-D-J7-single/best_ema`，一般都要覆盖。绝对或相对模式随权重读取，无需添加训练参数 `--joint-mode`。 |
+| `--policy.path` | 用第 3.1 节的 `"$POLICY"` 覆盖 YAML 默认路径。绝对或相对模式随权重读取，无需添加训练参数 `--joint-mode`。 |
 | `--robot.single_arm` | `true` 表示只接 P02 且 CAN 为正常模式（本例），`false` 为只听模式（预览默认值，要求 `LISTEN-ONLY`）。两种预览都不发送动作。 |
 | `--duration` | 每轮预测的时长上限，填有限的非负秒数。`60` 表示 60 秒，默认 `0` 表示不限时。 |
 | `--strategy.task_id` | `0` 抓取放置（默认）、`1` 堆叠、`2` 开抽屉。必须与 `run.json` 一致，换任务时显式填写，例如 `--strategy.task_id=1`。 |
@@ -353,13 +357,13 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
 
 ```bash
 lerobot-rollout --config_path=configs/inference/piper_flowdp3_execute.yaml \
-  --policy.path="$RUN/best_ema" --robot.allow_motion=true
+  --policy.path="$POLICY" --robot.allow_motion=true
 ```
 
 | 真机执行参数 | 可填值与当前执行配置 |
 |---|---|
 | `--config_path` | 本步使用 `configs/inference/piper_flowdp3_execute.yaml`，要求交互式 Guided RTC 和 D/J7 权重。只预览请用第 3.2 节的命令。 |
-| `--policy.path` | 填已通过预览的本地 `"$RUN/best_ema"` 目录，需有 `evaluation.json`。YAML 预填 `outputs/pick_place-D-J7-single/best_ema`，请按实际目录覆盖。不能填 `latest.pt`。 |
+| `--policy.path` | 沿用已通过预览的 `"$POLICY"`。若预览后同步了新的断点，先重新预览。 |
 | `--robot.allow_motion` | `false`（默认）拒绝启动真机执行。**`true` 授权运动，按当前配置启动时就会回位**。 |
 | `--robot.single_arm` | 布尔值。真机配置已设为 `true`，要求只接 P02 且 CAN 正常收发。`false` 会拒绝执行。 |
 | `--strategy.task_id`、`--duration` | 任务填 `0` 抓取放置（默认）、`1` 堆叠、`2` 开抽屉，与权重一致。时长填非负有限秒数，默认 `0` 不限时，正数到时按正常结束流程处理。 |

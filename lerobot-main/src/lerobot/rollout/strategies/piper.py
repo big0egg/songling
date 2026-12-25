@@ -28,13 +28,22 @@ def validate_execution(cfg: RolloutConfig) -> tuple[Workspace, float]:
     if cfg.robot.gripper_effort is None:
         raise ValueError("set gripper_effort explicitly for J7 execution")
     workspace, tolerance = validate_policy(cfg)
-    evaluation = json.loads((Path(cfg.policy.pretrained_path) / "evaluation.json").read_text())
+    folder = Path(cfg.policy.pretrained_path)
+    record = folder / "evaluation.json"
+    if folder.name == "last_ema" and not record.is_file():
+        raise FileNotFoundError("last_ema requires val/action_mse for the saved step in metrics.jsonl")
+    evaluation = json.loads(record.read_text())
     if not (
         type(evaluation.get("step")) is int
         and evaluation["step"] > 0
+        and type(evaluation.get("val/action_mse")) in (float, int)
         and 0 <= evaluation.get("val/action_mse", math.nan) < math.inf
     ):
-        raise ValueError("expected a validated FlowDP3 best_ema export")
+        raise ValueError("expected a validated FlowDP3 EMA export")
+    if folder.name == "last_ema":
+        source = json.loads((folder / "source.json").read_text())
+        if source.get("step") != evaluation["step"]:
+            raise ValueError("last_ema validation step differs from the exported EMA step")
     return workspace, tolerance
 
 

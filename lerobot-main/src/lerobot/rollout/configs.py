@@ -20,6 +20,7 @@ import abc
 import logging
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import ClassVar
 
 import draccus
@@ -463,6 +464,13 @@ class RolloutConfig:
                 "Remote inference owns policy/device configuration; omit --policy, --device and --use_torch_compile"
             )
         if policy_path:
+            if isinstance(strategy, PiperShadowStrategyConfig) and Path(policy_path).name in (
+                "latest.pt",
+                "last_ema",
+            ):
+                from .piper_checkpoint import prepare_last_ema
+
+                policy_path = str(prepare_last_ema(Path(policy_path)))
             yaml_overrides = parser.get_yaml_overrides("policy")
             cli_overrides = parser.get_cli_overrides("policy") or []
             self.policy = PreTrainedConfig.from_pretrained(
