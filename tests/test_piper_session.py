@@ -1,5 +1,6 @@
 """PiPER interaction, cancellation and homing. No real CAN or camera is opened."""
 
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -187,6 +188,12 @@ def wait_for(test, seconds=4):
     while not test():
         assert time.monotonic() < deadline
         time.sleep(0.003)
+
+
+def motion_events(root) -> list[dict]:
+    return [
+        json.loads(line) for line in (root / "motion.jsonl").read_text().splitlines()
+    ]
 
 
 def test_startup_requires_authorization_and_cannot_be_bypassed() -> None:
@@ -389,8 +396,8 @@ def test_drift_and_controller_fault_still_block_while_settling() -> None:
     ctrl._step(Phase.HOME_SETTLING)
     assert ctrl.phase == Phase.HOME_REQUIRED and "Gripper" in ctrl.message
     assert not ctrl.command("space")
-    robot.bus.status = lambda: (bytes.fromhex("0100010001000000"), True)
-    with pytest.raises(MotionLockedError, match="arrival not confirmed"):
+    robot.bus.status = lambda: (bytes.fromhex("0100010001000000"), False)
+    with pytest.raises(MotionLockedError, match="lost P02 enable"):
         robot.home_readiness(settling=True)
 
 
@@ -570,9 +577,10 @@ def test_pause_while_waiting_for_first_camera_frame_revokes_startup() -> None:
     strategy.run.assert_not_called()
 
 
-def test_startup_gripper_timeout_locks_out_policy() -> None:
+def test_startup_gripper_timeout_locks_out_policy(tmp_path) -> None:
     session, strategy, robot = new_session(home_on_start=True)
     ctrl = session.controller
+    robot.root = tmp_path
     robot.config.home_gripper_width_mm = 5
     wait = robot._wait_still
     robot._wait_still = lambda **kw: wait(**(kw | {"timeout": 0.4}))
@@ -587,6 +595,15 @@ def test_startup_gripper_timeout_locks_out_policy() -> None:
         ctrl.stop()
         worker.join(3)
     assert not worker.is_alive() and not ctrl.failed
+    rows = motion_events(tmp_path)
+    assert [row["event"] for row in rows] == ["home_requested", "locked"]
+    assert rows[-1]["phase"] == "startup" and "gripper stage" in rows[-1]["reason"]
+    assert rows[-1]["gripper_mm"] == 12 and rows[-1]["home_gripper_mm"] == 5
+    assert list(rows[-1]["home_progress_ns"]) == [
+        "joints_sent",
+        "joints_confirmed",
+        "gripper_sent",
+    ]
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure"])
@@ -883,7 +900,9 @@ def review_feedback(monkeypatch):
     ctrl = session.controller
     strategy.on_idle = Mock()
     now = 1_000_000_000
-    clock = SimpleNamespace(monotonic_ns=lambda: now)
+    clock = SimpleNamespace(
+        monotonic_ns=lambda: now, sleep=lambda sec: feed(round(sec * 1000))
+    )
     monkeypatch.setattr("lerobot.robots.piper.follower.time", clock)
     monkeypatch.setattr("lerobot.robots.piper.control_bus.time", clock)
     bus = robot.bus = ControlBus("offline", 0)
@@ -912,6 +931,150 @@ def review_feedback(monkeypatch):
     assert ctrl.phase == Phase.REVIEW
     yield ctrl, feed
     bus.send.assert_not_called()
+    strategy.run.assert_not_called()
+
+
+@pytest.fixture
+def post_home(review_feedback, tmp_path):
+    """Label the trial, then run both R stages with a simulated controller."""
+    ctrl, feed = review_feedback
+    robot = ctrl.robot
+    robot.root = tmp_path
+    robot.config.home_on_start = True
+    ctrl.recorder = Mock()
+    ctrl.recorder.name = "episode_000020"
+    assert ctrl.command("success")
+    ctrl._step(Phase.SAVING)
+    assert ctrl.reset()
+    with patch.object(robot.bus, "check_link"), patch.object(robot.bus, "send") as send:
+        ctrl._step(Phase.HOMING)
+        assert [call.args[0] for call in send.call_args_list] == [
+            0x151,
+            0x155,
+            0x156,
+            0x157,
+            0x159,
+        ]
+    assert ctrl.phase == Phase.READY and not ctrl.episode
+    yield ctrl, feed
+    assert ctrl.results == {"success": 1}
+    ctrl.recorder.end.assert_called_once_with("success", 0, lock_reason="")
+    ctrl.recorder.begin.assert_not_called()
+
+
+@pytest.mark.parametrize("key", [None, "space", "reset"])
+def test_arrival_flicker_after_r_needs_fresh_standstill_and_a_new_key(
+    post_home, tmp_path, key
+) -> None:
+    ctrl, feed = post_home
+    if key:
+        assert ctrl.command(key)
+    feed(5, status="0100010001000000")
+    if key is None:
+        feed(95)  # The entire glitch occurred between two idle ticks.
+    ctrl._step(ctrl.phase)
+    assert ctrl.phase == Phase.HOME_SETTLING and ctrl._segment_stop.is_set()
+    for command in ("space", "reset", "resume", "toggle"):
+        assert not ctrl.command(command)
+    feed(200)
+    feed(5, speed=0.032)
+    feed(200)
+    ctrl._step(ctrl.phase)
+    assert ctrl.phase == Phase.HOME_SETTLING
+    feed(5)
+    ctrl._step(ctrl.phase)
+    assert (
+        ctrl.phase == Phase.READY and ctrl._segment_stop.is_set() and not ctrl.episode
+    )
+    rows = motion_events(tmp_path)
+    assert [row["event"] for row in rows] == [
+        "home_requested",
+        "home_confirmed",
+        "home_settling",
+        "ready",
+    ]
+    assert (
+        rows[1]["phase"] == "homing"
+        and "gripper_confirmed" in rows[1]["home_progress_ns"]
+    )
+    assert "arrival" in rows[2]["reason"] and rows[-1]["enabled"]
+    assert ctrl.command("space") and ctrl.phase == Phase.RUNNING
+
+
+def test_repeated_arrival_loss_after_r_times_out_without_overwriting_trial(
+    post_home, tmp_path
+) -> None:
+    ctrl, feed = post_home
+    feed(5, status="0100010001000000")
+    ctrl._step(ctrl.phase)
+    for _ in range(24):
+        feed(195)
+        feed(5, status="0100010001000000")
+        ctrl._step(ctrl.phase)
+        assert ctrl.phase == Phase.HOME_SETTLING
+    feed(200, status="0100010001000000")
+    ctrl._strategy.on_idle.reset_mock()
+    ctrl._strategy.on_idle.side_effect = lambda ctx: (
+        ctrl.stop() if ctrl._strategy.on_idle.call_count == 2 else None
+    )
+    ctrl._work()
+    assert ctrl.phase == Phase.LOCKED and ctrl.robot._failed
+    assert not ctrl.reset() and not ctrl.command("space")
+    rows = motion_events(tmp_path)
+    assert rows[-1]["event"] == "locked" and rows[-1]["phase"] == "home_settling"
+    assert rows[-1]["last_episode"] == "episode_000020"
+    assert rows[-1]["status_2a1"] == "0100010001000000"
+    assert "5 s after home" in rows[-1]["reason"] == ctrl.lock_reason
+
+
+@pytest.mark.parametrize(
+    "loss",
+    [
+        {"enabled": False},
+        {"status": "0000010000000000"},
+        {"status": "0100020000000000"},
+    ],
+)
+def test_control_loss_after_home_is_latched_even_between_observations(
+    post_home, loss
+) -> None:
+    ctrl, feed = post_home
+    feed(5, status="0100010001000000")
+    ctrl._step(ctrl.phase)
+    feed(5, **loss)
+    feed(250)
+    with pytest.raises(
+        MotionLockedError, match="lost P02 enable or control mode after home"
+    ):
+        ctrl._step(ctrl.phase)
+    assert ctrl.robot._failed
+
+
+@pytest.mark.parametrize("drift_during_wait", [False, True])
+def test_recovered_arrival_after_home_never_waives_pose_tolerance(
+    post_home, drift_during_wait: bool
+) -> None:
+    ctrl, feed = post_home
+    feed(5, status="0100010001000000", j6=1.1 if drift_during_wait else 0)
+    ctrl._step(ctrl.phase)
+    feed(250, j6=0 if drift_during_wait else 1.1)
+    ctrl._step(ctrl.phase)
+    assert ctrl.phase == Phase.HOME_REQUIRED and "J6" in ctrl.message
+    assert not ctrl.command("space")
+
+
+def test_manual_home_without_startup_rechecks_arrival_and_allows_quit() -> None:
+    session, strategy, robot = new_session(home_on_start=False)
+    ctrl = session.controller
+    assert ctrl.reset()
+    ctrl._step(Phase.HOMING)
+    packets = list(robot.bus.packets)
+    robot.bus.status = lambda: (bytes.fromhex("0100010001000000"), True)
+    ctrl._step(Phase.READY)
+    assert ctrl.phase == Phase.HOME_SETTLING and not ctrl.command("space")
+    ctrl.stop()
+    ctrl._work()
+    assert ctrl.stopped and not ctrl.failed and robot.bus.packets == packets
     strategy.run.assert_not_called()
 
 

@@ -32,15 +32,26 @@ from lerobot.policies.rtc import RTCProcessor
 from lerobot.rollout.strategies.piper_metrics import METRICS, summarize
 
 PERIOD = 100_000_000
+REPLAN_STEPS = 12
+PREFIX_STEPS = 4
 
 
-def rtc_config():
-    raw = yaml.safe_load(Path("configs/inference/piper_flowdp3_rtc.yaml").read_text())
+def rtc_config(mode: str = "rtc"):
+    raw = yaml.safe_load(
+        Path(f"configs/inference/piper_flowdp3_{mode}.yaml").read_text()
+    )
     assert raw["strategy"]["cuda_graphs"] is False and raw["fps"] == 10
     cfg = draccus.decode(InferenceEngineConfig, raw["inference"])
     assert cfg.rtc.prefix_attention_schedule == RTCAttentionSchedule.EXP
-    assert cfg.rtc.execution_horizon == 6 and cfg.queue_threshold == 11
     return cfg
+
+
+def test_preview_and_execution_share_rtc_schedule() -> None:
+    cfg = rtc_config()
+    assert cfg == rtc_config("execute")
+    assert cfg.rtc.enabled and cfg.rtc.mode == "guided"
+    assert cfg.rtc.execution_horizon == PREFIX_STEPS
+    assert 16 - cfg.queue_threshold == REPLAN_STEPS
 
 
 def frame():
@@ -102,7 +113,7 @@ def test_flow_direction_jacobian_and_eager_equivalence():
     cfg = FlowDP3Config(down_dims=(8, 16, 32), num_inference_steps=1, fm_eps=0.5)
     proc = RTCProcessor(rtc_config().rtc)
     cond, noise = torch.randn(1, 128), torch.randn(1, 16, 7)
-    prefix = torch.ones(6, 7)
+    prefix = torch.ones(PREFIX_STEPS, 7)
     # At t=0.5 and v=-2x, x_clean = x + (1-t)v = 0. Its Jacobian must vanish.
     result = sample_actions(
         lambda x, t, c: -2 * x,
@@ -124,7 +135,7 @@ def test_flow_direction_jacobian_and_eager_equivalence():
         prefix=prefix,
         inference_delay=2,
     )
-    assert (guided[:, :6] > 0).all() and not guided[:, 6:].any()
+    assert (guided[:, :PREFIX_STEPS] > 0).all() and not guided[:, PREFIX_STEPS:].any()
     cfg = FlowDP3Config(num_points=512, down_dims=(8, 16, 32))
     policy = get_policy_class("flowdp3")(cfg).eval()
     batch = {k: torch.as_tensor(v)[None] for k, v in frame().items()}
@@ -178,18 +189,18 @@ def test_real_rtc_worker_warmup_and_prefix(device):
             )
         assert engine.action_queue.empty()
         engine.reset()
-        base = time.monotonic_ns() - 10 * PERIOD
+        base = time.monotonic_ns() - (REPLAN_STEPS + 1) * PERIOD
         with torch.inference_mode():
             assert engine.tick(frame(), base, base) == "waiting"
             wait_for(engine, lambda: engine.action_queue.qsize() == 16)
-            for i in range(1, 6):
+            for i in range(1, REPLAN_STEPS + 1):
                 t = base + i * PERIOD
                 step = engine.tick(frame(), t, t)
                 assert step.index == i and step.refill == (i == 1)
                 assert step.actions.shape == (1, 16, 7)
                 torch.testing.assert_close(step.action, step.actions[0, i])
             wait_for(engine, lambda: engine._runtime.pending is None)
-            t = base + 6 * PERIOD
+            t = base + (REPLAN_STEPS + 1) * PERIOD
             step = engine.tick(frame(), t, t)
             assert step.index == 1 and step.source_ns == t - PERIOD and step.refill
             assert step.delay > 0 and torch.isfinite(step.action).all()
@@ -232,25 +243,25 @@ def test_slot_alignment_and_prefix_across_delays(delay, joint_mode):
     try:
         assert tick(0) == "waiting"
         wait_for(engine, lambda: engine.action_queue.qsize() == 16)
-        for i in range(1, 5 + delay):
+        for i in range(1, REPLAN_STEPS + delay):
             step = tick(i)
             anchor = 2 if joint_mode == "relative" else 0
             assert step.action[0] == 2 * (100 + i) + 1 + anchor
             assert step.action[6] == 2 * (100 + i) + 1
-            if i == 5:
+            if i == REPLAN_STEPS:
                 assert started.wait(5)
-        # The replacement was bound to slot 5 before A5 was consumed.
-        expected = torch.arange(105, 111, dtype=torch.float32)[:, None].repeat(1, 7)
+        # Reserve the four remaining actions before consuming slot 12.
+        expected = torch.arange(112, 116, dtype=torch.float32)[:, None].repeat(1, 7)
         if joint_mode == "relative":
-            # q(0) = 2, q(5) = 12, action std = 2. Preserve the absolute gripper.
-            expected[:, :6] -= 5
+            # q(0) = 2, q(12) = 26, action std = 2. Preserve the absolute gripper.
+            expected[:, :6] -= REPLAN_STEPS
         torch.testing.assert_close(draws[1][1], expected)
         now[0] += 50_000_000
         release.set()
         wait_for(engine, lambda: engine._runtime.pending is None)
-        step = tick(5 + delay)
+        step = tick(REPLAN_STEPS + delay)
         assert step.index == delay and step.refill
-        anchor = 12 if joint_mode == "relative" else 0
+        anchor = 2 * (REPLAN_STEPS + 1) if joint_mode == "relative" else 0
         assert step.action[0] == 2 * (200 + delay) + 1 + anchor
         assert step.action[6] == 2 * (200 + delay) + 1
         assert step.remaining == 15 - delay and len(draws) == 2
@@ -418,7 +429,7 @@ def test_rollout_yaml_to_shadow_log_without_hardware(tmp_path, monkeypatch, mode
             f"--robot.output={tmp_path}",
             "--strategy.visualize=false",
             "--strategy.gpu_geometry=false",
-            "--duration=1.5",
+            "--duration=2.0",
         ],
     )
 

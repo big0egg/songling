@@ -52,6 +52,7 @@ class HomeReadiness:
 class PiperFollowerConfig(PiperObserverConfig):
     allow_motion: bool = False
     speed_percent: int = 10
+    ee_speed_percent: int = 10
     gripper_effort: int | None = None  # SDK units of 0.001 N m. None omits gripper TX.
     home_on_start: bool = False
     home_joint_deg: list[float] | None = None
@@ -62,6 +63,8 @@ class PiperFollowerConfig(PiperObserverConfig):
         super().__post_init__()
         if type(self.speed_percent) is not int or not 1 <= self.speed_percent <= 100:
             raise ValueError("speed_percent must be an integer in [1, 100]")
+        if type(self.ee_speed_percent) is not int or not 1 <= self.ee_speed_percent <= 100:
+            raise ValueError("ee_speed_percent must be an integer in [1, 100]")
         if self.gripper_effort is not None and (
             type(self.gripper_effort) is not int or not 0 <= self.gripper_effort <= 5000
         ):
@@ -147,6 +150,8 @@ class PiperFollower(PiperObserver):
         self._pause_ns = 0
         self._homing = False
         self._home_confirmed = False
+        self._home_deviation: str | None = None
+        self.home_progress_ns: dict[str, int] = {}
         self._configured_once = False
         self._review_confirmed_ns = 0
         self._review_wait_ns: int | None = None
@@ -385,38 +390,41 @@ class PiperFollower(PiperObserver):
             self._check_idle_status(*self.bus.status())
 
     def begin_review(self) -> None:
-        """Only after confirm_end has established standstill for this trial."""
+        """Arm the read-only arrival check only after a confirmed end or completed home."""
         self._review_confirmed_ns = time.monotonic_ns()
         self._review_wait_ns = None
 
     def review_ready(self) -> bool:
-        """Recheck a transient loss of arrival after a confirmed end. Never send a frame."""
+        return self._arrival_wait("during review") is None
+
+    def _arrival_wait(self, context: str) -> str | None:
+        """Return a reason to keep waiting, with a single deadline for all arrival edges."""
         if not self._configured_once or not self._review_confirmed_ns:
             self.check_idle()
-            return True
+            return None
         now = time.monotonic_ns()
         status, enabled, arrived_since, control_lost = self.bus.review_status()
         if not enabled or status[0] != 1 or status[2] != 1 or control_lost > self._review_confirmed_ns:
-            self._lock_motion("lost P02 enable or control mode during review")
+            self._lock_motion(f"lost P02 enable or control mode {context}")
         if status[4] not in (0, 1):
-            self._lock_motion("unexpected P02 arrival status during review")
+            self._lock_motion(f"unexpected P02 arrival status {context}")
         if self._review_wait_ns is None:
             if status[4] == 0 and arrived_since <= self._review_confirmed_ns:
-                return True
+                return None
             self._review_wait_ns = now
-        # One deadline for the whole disturbance, even if the arrival bit toggles.
+        reason = "controller reports not at target"
+        if status[4] == 0:
+            _, reason = self.stationary_window(
+                self.bus.snapshot(), max(self._review_wait_ns, arrived_since), check_width=True
+            )
         if now - self._review_wait_ns >= _REVIEW_TIMEOUT_NS:
-            self._lock_motion("P02 arrival or standstill unconfirmed for 5 s during review")
-        if status[4] != 0:
-            return False
-        pose, _ = self.stationary_window(
-            self.bus.snapshot(), max(self._review_wait_ns, arrived_since), check_width=True
-        )
-        if pose is None:
-            return False
+            detail = reason or "confirmation window completed too late"
+            self._lock_motion(f"P02 arrival or standstill unconfirmed for 5 s {context} ({detail})")
+        if reason:
+            return f"Rechecking arrival {context} ({reason})"
         self._review_confirmed_ns = now
         self._review_wait_ns = None
-        return True
+        return None
 
     @staticmethod
     def stationary_window(
@@ -458,9 +466,10 @@ class PiperFollower(PiperObserver):
 
     def home_readiness(self, *, settling: bool) -> HomeReadiness:
         """Check an already completed home while waiting for a new trial. Never command motion."""
-        self.check_idle()
         if not self._home_confirmed:
+            self.check_idle()
             return HomeReadiness(deviation="Home has not been confirmed")
+        wait = self._arrival_wait("after home")
         angles, width = self._home_target()
         samples = self.bus.snapshot()
         actual = samples[-1]
@@ -475,10 +484,15 @@ class PiperFollower(PiperObserver):
             raise RuntimeError("invalid P02 feedback while checking the home pose")
         errors = np.abs(actual.q - angles)
         joint = int(np.argmax(errors))
+        # A return to the nominal pose during the arrival recheck must not erase observed drift.
         if errors[joint] > _HOME_TOLERANCE:
-            return HomeReadiness(deviation=f"J{joint + 1} is {math.degrees(errors[joint]):.3f} deg from home")
-        if abs(actual.width - width) > _HOME_WIDTH_TOLERANCE:
-            return HomeReadiness(deviation=f"Gripper is {abs(actual.width - width) * 1000:.2f} mm from home")
+            self._home_deviation = f"J{joint + 1} is {math.degrees(errors[joint]):.3f} deg from home"
+        elif abs(actual.width - width) > _HOME_WIDTH_TOLERANCE:
+            self._home_deviation = f"Gripper is {abs(actual.width - width) * 1000:.2f} mm from home"
+        if wait:
+            return HomeReadiness(settling=wait)
+        if self._home_deviation:
+            return HomeReadiness(deviation=self._home_deviation)
         if settling:
             pose, reason = self.stationary_window(samples)
             if pose is None:
@@ -600,7 +614,8 @@ class PiperFollower(PiperObserver):
             self._lock_motion(f"P02 normal end or controller arrival unconfirmed after {timeout:g} s")
         if stopping:
             self._lock_motion(f"P02 stop or controller arrival unconfirmed after {timeout:g} s")
-        self._lock_motion("P02 home position or opening unconfirmed")
+        stage = "joints" if width is None else "gripper"
+        self._lock_motion(f"P02 home position or opening unconfirmed at {stage} stage after {timeout:g} s")
 
     def _home_target(self) -> tuple[np.ndarray, float]:
         cfg = self.config
@@ -614,6 +629,7 @@ class PiperFollower(PiperObserver):
 
     def home(self, cancelled: Callable[[], bool]) -> None:
         """Startup and R share one move outside RTC. Verify the arm before moving the gripper."""
+        self.home_progress_ns.clear()
         angles, width = self._home_target()
         if self._motion_pending or self._active:
             raise RuntimeError("cannot home with a pending motion")
@@ -635,14 +651,19 @@ class PiperFollower(PiperObserver):
                     self._send_targets(
                         group, {"submitted_ids": [], "deadline_ns": time.monotonic_ns() + 100_000_000}
                     )
+                    stage = "joints" if opening is None else "gripper"
+                    self.home_progress_ns[f"{stage}_sent"] = time.monotonic_ns()
                     if opening is None:
                         self._joint_goal = angles
                         self._goal_tolerance = _HOME_TOLERANCE
                     self._wait_still(timeout=15.0, angles=angles, width=opening)
+                    self.home_progress_ns[f"{stage}_confirmed"] = time.monotonic_ns()
                 with self._tx_lock:
                     self._check()
                     self._motion_pending = False
                     self._home_confirmed = True
+                    self._home_deviation = None
+                    self.begin_review()
         finally:
             self._homing = False
 

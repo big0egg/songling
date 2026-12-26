@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from lerobot.common.piper import ACTION_EE, ACTION_NAMES
 from lerobot.configs import FeatureType, PreTrainedConfig
 from lerobot.datasets import (
     LeRobotDataset,
@@ -518,6 +519,17 @@ def build_rollout_context(
     policy_config = cfg.policy
     if policy_config is None:
         raise ValueError("--policy.path is required for rollout")
+    piper_ee = piper and policy_config.action_key == ACTION_EE
+    if piper_ee:
+        from lerobot.robots.piper.robot_kinematic_processor import make_piper_ik_processor
+
+        if robot_action_processor is not None:
+            raise ValueError("PiPER E10 requires its own Placo action processor")
+        robot_action_processor = make_piper_ik_processor(workspace)
+        if cfg.strategy.type == "piper":
+            cfg = copy(cfg)
+            cfg.robot = replace(cfg.robot, speed_percent=cfg.robot.ee_speed_percent)
+            logger.warning("PiPER E10 uses local Placo IK and MOVE J speed %d%%", cfg.robot.speed_percent)
     logger.info("Loading policy from '%s'...", policy_config.pretrained_path)
     # Policy constructors and custom processors must use the resolved rollout device too.
     policy_config.device = cfg.device
@@ -606,10 +618,13 @@ def build_rollout_context(
             k: v for k, v in robot.action_features.items() if keep_all or k.endswith((".pos", ".vel"))
         }
         action_features_hw = _align_to_checkpoint_order(action_features_hw, checkpoint_order, what="action")
+        # The policy and its RTC prefix stay in TCP space. Only the robot processor
+        # converts the selected action into the seven physical driver channels.
+        action_features = dict.fromkeys(ACTION_NAMES[ACTION_EE], float) if piper_ee else action_features_hw
 
         dataset_features = _aggregate_rollout_features(
             processors,
-            action_features_hw,
+            action_features,
             observation_features_hw,
             use_videos=cfg.dataset.video if cfg.dataset else True,
         )
@@ -622,8 +637,7 @@ def build_rollout_context(
                 "shape": policy_config.input_features[policy_config.cloud_key].shape,
                 "names": ["point", "channel"],
             }
-        # ``action_features_hw`` is already in checkpoint order, so it *is* the dispatch order.
-        ordered_action_keys = list(action_features_hw)
+        ordered_action_keys = list(action_features)
         _assert_state_matches_action_order(dataset_features, ordered_action_keys)
 
         # Validate visual features if no rename_map is active

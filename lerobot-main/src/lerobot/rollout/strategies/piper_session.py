@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import time
 import traceback
 from collections import Counter
@@ -9,6 +11,8 @@ from collections.abc import Callable
 from enum import StrEnum
 from threading import Thread
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 from lerobot.datasets.piper import load_task
 from lerobot.robots.piper import MotionCancelledError, MotionLockedError
@@ -44,6 +48,7 @@ class Phase(StrEnum):
 
 
 _HOME_PHASES = (Phase.STARTUP, Phase.HOMING)
+logger = logging.getLogger(__name__)
 
 
 class PiperSession(RolloutController):
@@ -68,6 +73,7 @@ class PiperSession(RolloutController):
         self.recorder: PiperRecorder | None = None
         self.episode = False
         self._start_pending = False
+        self._after_home = False
         self.pauses = 0
         self.started = 0.0
         self.results: Counter[str] = Counter()
@@ -130,8 +136,50 @@ class PiperSession(RolloutController):
         self.episode = False
         self._start_pending = False
 
+    def _motion_event(self, event: str, phase: Phase, reason: str = "") -> None:
+        """Persist sparse session events even after the trial has already been labelled."""
+        robot = self.robot
+        cfg = robot.config
+        try:
+            if not robot.root.is_dir():
+                return
+            row = {
+                "time_ns": time.time_ns(),
+                "monotonic_ns": time.monotonic_ns(),
+                "event": event,
+                "phase": phase.value,
+                "reason": reason,
+                "last_episode": self.recorder.name if self.recorder is not None else "",
+                "home_joint_deg": cfg.home_joint_deg,
+                "home_gripper_mm": cfg.home_gripper_width_mm,
+                "home_progress_ns": robot.home_progress_ns.copy(),
+            }
+            try:
+                status, enabled, arrived, lost = robot.bus.review_status()
+                row.update(
+                    status_2a1=status.hex(), enabled=enabled, arrived_since_ns=arrived, control_lost_ns=lost
+                )
+                sample = robot.bus.snapshot()[-1]
+                if sample.reason or sample.q is None or sample.dq is None:
+                    raise ValueError(sample.reason or "incomplete motion feedback")
+                if not np.isfinite([*sample.q, *sample.dq, sample.width]).all():
+                    raise ValueError("nonfinite motion feedback")
+                row.update(
+                    feedback_ns=sample.ns,
+                    joints_deg=np.rad2deg(sample.q).tolist(),
+                    speed_rad_s=sample.dq.tolist(),
+                    gripper_mm=sample.width * 1000,
+                )
+            except (RuntimeError, ValueError) as exc:
+                row["feedback_error"] = str(exc)
+            with (robot.root / "motion.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(row, allow_nan=False) + "\n")
+        except (OSError, TypeError, ValueError):
+            logger.exception("Could not record P02 motion event %s (%s)", event, reason)
+
     def _fault(self, reason: str) -> None:
         with self._control_lock:
+            previous = self.phase
             self.phase = Phase.FAULT
             self._segment_stop.set()
             self._stop_requested.set()
@@ -140,6 +188,8 @@ class PiperSession(RolloutController):
             self.robot.request_pause()
         except Exception:
             self._strategy_failure_traceback += "\n" + traceback.format_exc()
+        if previous != Phase.FAULT:
+            self._motion_event("fault", previous, reason)
 
     def _revoke(self, target: Phase) -> None:
         # Called with _control_lock held. The CAN lock covers at most one in-flight
@@ -244,42 +294,57 @@ class PiperSession(RolloutController):
         self._finish("aborted")
         if self._segment_stop.is_set():
             return
+        self._after_home = False
         self._running.set()
         try:
+            self.robot.home_progress_ns.clear()
+            self._motion_event("home_requested", phase)
             # Idle means that the previous motion ended. The current pose may differ from home.
             self.robot.check_idle()
             if phase == Phase.STARTUP:
                 self._strategy.wait_for_observation(self._ctx)
             if self._segment_stop.is_set():
+                self._motion_event("home_cancelled", phase)
                 return
             self.robot.home(lambda: self._segment_stop.is_set() or self.failed)
+            self._after_home = True
             self._transition(phase, Phase.READY)
+            self._motion_event("home_confirmed", phase)
         except MotionCancelledError:
             if not self._segment_stop.is_set():
                 raise
+            self._motion_event("home_cancelled", phase)
         finally:
             self._running.clear()
 
     def _home_ready(self, expected: Phase) -> bool:
-        """Latch position drift. A speed excursion only requires a new stationary window."""
+        """Latch position drift. Recheck arrival or a speed excursion without issuing a target."""
         settling = expected == Phase.HOME_SETTLING
         check = self.robot.home_readiness(settling=settling)
         with self._control_lock:
             if self.phase != expected or self._stop_requested.is_set() or self._global_shutdown.is_set():
                 return False
             if check.deviation is None and check.settling is None:
-                if settling:
-                    # Never replay a Space pressed before or during the wait.
-                    self.phase = Phase.READY
-                    self.message = "Stationary. Press Space to start."
-                return True
-            self._segment_stop.set()
-            if check.deviation is not None:
-                self.phase = Phase.HOME_REQUIRED
-                self.message = f"{check.deviation}. Check the area and press R to home."
+                if not settling:
+                    return True
+                # Never replay a Space pressed before or during the wait.
+                self.phase = Phase.READY
+                self.message = "Stationary. Press Space to start."
             else:
-                self.phase = Phase.HOME_SETTLING
-                self.message = f"Waiting for 200 ms of stationary feedback. {check.settling}"
+                self._segment_stop.set()
+                if check.deviation is not None:
+                    self._after_home = False
+                    self.phase = Phase.HOME_REQUIRED
+                    self.message = f"{check.deviation}. Check the area and press R to home."
+                else:
+                    self._after_home = True
+                    self.phase = Phase.HOME_SETTLING
+                    self.message = f"Waiting for 200 ms of stationary feedback. {check.settling}"
+            target = self.phase
+        if target != expected:
+            self._motion_event(target.value, expected, check.deviation or check.settling or "")
+        if target == Phase.READY:
+            return True
         # A late deviation can occur after the writer began but before policy control.
         self._finish("aborted")
         return False
@@ -294,9 +359,10 @@ class PiperSession(RolloutController):
 
     def _run_motion(self, phase: Phase) -> None:
         if not self.episode:
-            self._start_pending = self.robot.config.home_on_start
+            self._start_pending = self.robot.config.home_on_start or self._after_home
         if self._start_pending and not self._home_ready(phase):
             return
+        self._after_home = False
         if not self.episode:
             if self.recorder is not None:
                 self.recorder.begin()
@@ -373,14 +439,19 @@ class PiperSession(RolloutController):
     def _lock_motion(self, reason: str) -> None:
         """Finish the trial and keep observation alive. No transition back to motion."""
         with self._control_lock:
+            previous = self.phase
             self._segment_stop.set()
             self.lock_reason = self.message = reason
             self.phase = Phase.LOCKED
         # A home timeout may have a pending target. A pause already submitted
         # its stop request, so request_pause() will not submit it a second time.
-        self.robot.request_pause()
-        self._ctx.policy.inference.pause()
-        self._strategy.reset_control_state()
+        try:
+            self.robot.request_pause()
+            self._ctx.policy.inference.pause()
+            self._strategy.reset_control_state()
+        finally:
+            logger.error("P02 LOCKED in %s: %s", previous.value, reason)
+            self._motion_event("locked", previous, reason)
         self._finish("fault")
 
     def _step(self, phase: Phase) -> None:
@@ -390,6 +461,9 @@ class PiperSession(RolloutController):
             and phase in (Phase.RUNNING, Phase.HOMING)
             and not self._review_ready(phase)
         ):
+            return
+        # A repeated R can race the first idle tick after a successful home.
+        if phase == Phase.HOMING and self._after_home and not self._home_ready(phase):
             return
         if phase in _HOME_PHASES:
             self._prepare_home(phase)
@@ -410,7 +484,9 @@ class PiperSession(RolloutController):
             if phase in (self._review_phase, Phase.REVIEW_SETTLING):
                 self._review_ready(phase)
                 return
-            if phase in (Phase.READY, Phase.HOME_SETTLING) and self.robot.config.home_on_start:
+            if phase in (Phase.READY, Phase.HOME_SETTLING) and (
+                self.robot.config.home_on_start or self._after_home
+            ):
                 self._home_ready(phase)
                 return
             self.robot.check_idle()

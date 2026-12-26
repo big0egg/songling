@@ -4,6 +4,8 @@ robot:
   allow_motion: false
   # MOVE J position-speed mode applies this percentage. Teleoperation's high-follow mode ignores it.
   speed_percent: 100
+  # Absolute E10 uses its own MOVE J speed after local Placo IK.
+  ee_speed_percent: 100
   # SDK units of 0.001 N m. Applies to both policy actions and the 5 mm home command.
   gripper_effort: 1000
   # With motion authorized, startup moves BEFORE Space. R uses the same target.
@@ -29,12 +31,12 @@ strategy:
   cuda_graphs: false
 inference:
   type: rtc
-  queue_threshold: 11
+  queue_threshold: 4  # 16 predicted steps, normally replan every 12 at 10 Hz.
   action_starvation_grace_s: 0.0
   rtc:
     enabled: true
     mode: guided
-    execution_horizon: 6
+    execution_horizon: 4
     prefix_attention_schedule: EXP
     max_guidance_weight: 10.0
 device: cuda

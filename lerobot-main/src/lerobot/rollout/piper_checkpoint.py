@@ -63,7 +63,7 @@ def _export(checkpoint: Path, folder: Path) -> int:
     evaluation = _validation(checkpoint.parent / "metrics.jsonl", step)
     pre.save_pretrained(folder)
     post.save_pretrained(folder)
-    _validate_statistics(folder, cfg.joint_mode)
+    _validate_statistics(folder, cfg.joint_mode, cfg.action_key)
     policy.save_pretrained(folder)
     (folder / "sampling.json").write_text(json.dumps(sampling.metadata(), indent=2))
     if evaluation is not None:

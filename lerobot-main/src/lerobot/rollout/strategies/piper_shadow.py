@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
-from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, DISTANCE, GRIP, STATE_NAMES
+from lerobot.common.piper import ACTION_EE, ACTION_JOINT, ACTION_NAMES, DISTANCE, GRIP, STATE_NAMES
 from lerobot.datasets.piper import load_task
 from lerobot.datasets.piper.sampling import ActionSampling, sampling_for_run
 from lerobot.datasets.piper.synchronizer import PERIOD
@@ -19,6 +19,7 @@ from lerobot.inference import PiperRTCInferenceEngine, RTCInferenceConfig, SyncI
 from lerobot.policies import FlowDP3Config
 from lerobot.processor.piper_geometry.calibration import Workspace
 from lerobot.robots.piper import PiperObserverConfig
+from lerobot.robots.piper.robot_kinematic_processor import PiperIKError, PiperInverseKinematics
 
 from ..configs import PiperShadowStrategyConfig, RolloutConfig
 from ..context import RolloutContext
@@ -51,8 +52,13 @@ def prepare_acceleration(robot, policy, cfg: PiperShadowStrategyConfig) -> None:
     )
 
 
-def _validate_statistics(folder: Path, joint_mode: str = "absolute") -> None:
-    """Verify J7 coordinates and normalization before opening any hardware."""
+def _validate_statistics(folder: Path, joint_mode: str = "absolute", action_key: str = ACTION_JOINT) -> None:
+    """Check normalization in policy coordinates, before conversion to physical joints."""
+    if action_key not in ACTION_NAMES or joint_mode not in ("absolute", "relative"):
+        raise ValueError("unknown PiPER action contract")
+    if action_key == ACTION_EE and joint_mode != "absolute":
+        raise ValueError("E10 requires absolute TCP actions")
+    size_action = len(ACTION_NAMES[action_key])
     loaded = []
     relative = "relative_actions_processor"
     absolute = "absolute_actions_processor"
@@ -78,12 +84,16 @@ def _validate_statistics(folder: Path, joint_mode: str = "absolute") -> None:
             if names != ([relative, key] if conversion == relative else [key, absolute]):
                 raise ValueError(f"incorrect relative J7 processor order in {filename}")
         elif transforms:
-            raise ValueError("absolute J7 checkpoint contains relative action processors")
-        files = [s.get("state_file") for s in steps if s["registry_name"] == key]
-        if len(files) != 1 or not files[0]:
+            kind = "E10" if action_key == ACTION_EE else "J7"
+            raise ValueError(f"absolute {kind} checkpoint contains relative action processors")
+        normalizers = [s for s in steps if s["registry_name"] == key]
+        if len(normalizers) != 1 or not normalizers[0].get("state_file"):
             raise ValueError(f"missing {key} training statistics")
-        loaded.append(load_file(folder / files[0]))
-    for name, size in (("observation.state", 23), ("action", 7)):
+        features = normalizers[0].get("config", {}).get("features", {})
+        if "action" in features and features["action"]["shape"] != [size_action]:
+            raise ValueError(f"invalid {key} action shape for {action_key}")
+        loaded.append(load_file(folder / normalizers[0]["state_file"]))
+    for name, size in (("observation.state", len(STATE_NAMES)), ("action", size_action)):
         for stat in ("mean", "std"):
             key = f"{name}.{stat}"
             value = loaded[0].get(key)
@@ -93,7 +103,7 @@ def _validate_statistics(folder: Path, joint_mode: str = "absolute") -> None:
                 or not torch.isfinite(value).all()
                 or (stat == "std" and (value <= 0).any())
             ):
-                raise ValueError(f"invalid {key}")
+                raise ValueError(f"invalid {key} for {action_key}, expected {size} finite values")
             if name == "action" and (key not in loaded[1] or not torch.equal(value, loaded[1][key])):
                 raise ValueError(f"mismatched {key}")
 
@@ -124,14 +134,15 @@ def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
     policy = cfg.policy
     if (
         not isinstance(policy, FlowDP3Config)
-        or policy.action_key != ACTION_JOINT
+        or policy.action_key not in ACTION_NAMES
         or policy.cloud_key != DISTANCE
         or policy.num_points != 2048
         or policy.use_amp
         or policy.use_peft
         or not policy.pretrained_path
     ):
-        raise ValueError("expected a local FP32 FlowDP3 J7 checkpoint with 2048 vector points")
+        raise ValueError("expected a local FP32 FlowDP3 J7 or E10 checkpoint with 2048 vector points")
+    policy.validate_features()
     if isinstance(cfg.inference, RTCInferenceConfig):
         rtc = cfg.inference.rtc
         if (
@@ -142,9 +153,7 @@ def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
             or not 0 < rtc.execution_horizon <= cfg.inference.queue_threshold < policy.horizon
             or not math.isfinite(rtc.max_guidance_weight)
         ):
-            raise ValueError(
-                "shadow requires guided D/J7 RTC, eager inference and 0 < prefix <= threshold < 16"
-            )
+            raise ValueError("shadow requires guided D RTC, eager inference and 0 < prefix <= threshold < 16")
     elif policy.rtc_config is not None and policy.rtc_config.enabled:
         raise ValueError("Sync requires a policy without active RTC guidance")
     task, recording = load_task(cfg.strategy.task_id)
@@ -169,10 +178,10 @@ def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
         raise ValueError("training workspace or point count mismatch")
     if (task.task_id, task.name) != (run["task_id"], run["task"]):
         raise ValueError("task mismatch")
-    saved_policy = {"joint_mode": "absolute", **run["policy"]}
+    saved_policy = {"joint_mode": "absolute", "action_key": ACTION_JOINT, **run["policy"]}
     if any(getattr(policy, k) != (tuple(v) if isinstance(v, list) else v) for k, v in saved_policy.items()):
         raise ValueError("checkpoint policy differs from run.json")
-    _validate_statistics(folder, policy.joint_mode)
+    _validate_statistics(folder, policy.joint_mode, policy.action_key)
     if cfg.device != "cuda" or not torch.cuda.is_available():
         raise RuntimeError("PiPER shadow requires a working CUDA device")
     cfg.task = task.description
@@ -180,26 +189,36 @@ def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
     return ws, recording["max_sync_ms"]
 
 
-def decode_prediction(first, chunk, workspace: Workspace, index: int = 0) -> tuple[np.ndarray, np.ndarray]:
+def decode_prediction(
+    first, chunk, workspace: Workspace, index: int = 0, action_key: str = ACTION_JOINT
+) -> tuple[np.ndarray, np.ndarray]:
+    size = len(ACTION_NAMES[action_key])
     if (
-        chunk.shape not in ((1, 8, 7), (1, 16, 7))
-        or first.shape != (7,)
+        chunk.shape not in ((1, 8, size), (1, 16, size))
+        or first.shape != (size,)
         or not 0 <= index < chunk.shape[1]
         or not torch.allclose(first, chunk[0, index])
     ):
         raise ValueError("unexpected action shape or engine action differs from the queued step")
     actions = chunk[0].detach().cpu().numpy()
     if not np.isfinite(actions).all():
-        raise ValueError("nonfinite J7")
+        raise ValueError(f"nonfinite {action_key}")
+    if action_key == ACTION_EE:
+        return actions, actions[:, :3]
     tcp = np.stack([workspace.target_pose(q[:6])[:3] for q in actions])
     return actions, tcp
 
 
 class PiperShadowStrategy(RolloutStrategy):
     execution = False
+    ik: PiperInverseKinematics | None = None
 
     def _dispatch(self, ctx: RolloutContext, row: dict) -> None:
-        """The observer has no action channel."""
+        """Run the same E10 processor for diagnosis without calling the driver."""
+        if self.ik is not None:
+            candidate = dict(zip(ACTION_NAMES[ACTION_EE], row["candidate"], strict=True))
+            obs = dict(zip(STATE_NAMES, row["state"], strict=True))
+            ctx.processors.robot_action_processor((candidate, obs))
 
     def _interrupt(self, reason: str) -> None:
         if self.execution:
@@ -216,10 +235,14 @@ class PiperShadowStrategy(RolloutStrategy):
         if next(policy.parameters()).device.type != "cuda":
             raise RuntimeError("policy is not on CUDA")
         if (
-            tuple(ctx.data.ordered_action_keys) != ACTION_NAMES[ACTION_JOINT]
+            tuple(ctx.data.ordered_action_keys) != ACTION_NAMES[policy.config.action_key]
             or tuple(ctx.data.dataset_features["observation.state"]["names"]) != STATE_NAMES
         ):
             raise ValueError("PiPER column order mismatch")
+        if policy.config.action_key == ACTION_EE:
+            self.ik = ctx.processors.robot_action_processor.get_step(PiperInverseKinematics)
+            if self.ik is None:
+                raise RuntimeError("PiPER E10 processor missing")
         self.log = ShadowLog(
             robot,
             ctx.runtime.cfg,
@@ -392,8 +415,8 @@ class PiperShadowStrategy(RolloutStrategy):
                 break
             if chunk_start is None or chunk_depth is None or chunk_start + index * PERIOD != last_slot:
                 raise RuntimeError("action queue out of sync with observation slots")
-            actions, tcp = decode_prediction(first, chunk, robot.workspace, index)
-            limited_action = robot.sdk_limits.apply(actions[index])
+            actions, tcp = decode_prediction(first, chunk, robot.workspace, index, policy.config.action_key)
+            limited_action = None if self.ik is not None else robot.sdk_limits.apply(actions[index])
             if robot.bus.failure is not None:
                 raise RuntimeError("P02 feedback fault during inference") from robot.bus.failure
             ready = time.monotonic_ns()
@@ -425,15 +448,34 @@ class PiperShadowStrategy(RolloutStrategy):
                 actions=actions.tolist(),
                 tcp=tcp.tolist(),
             )
+            if self.ik is not None:
+                self.ik.reset()
             try:
                 if status == "valid":
                     self._dispatch(ctx, row)
                 else:
                     self._interrupt(status)
+            except PiperIKError as exc:
+                row.update(status="ik_failed", dispatch_error=str(exc), queue_remaining=0)
+                if self.execution:
+                    raise  # The session revokes the segment and requests a stop.
+                engine.reset()
             except Exception as exc:
                 row["dispatch_error"] = str(exc)
                 raise
             finally:
+                if self.ik is not None and self.ik.last:
+                    row.update(self.ik.last)
+                    done = row["ik_ready_ns"]
+                    row.update(
+                        ready_ns=done,
+                        total_ms=(done - row["depth_ns"]) / 1e6,
+                        check_ms=(done - inferred) / 1e6,
+                    )
+                    if done >= deadline and row["status"] == "valid":
+                        row.update(status="expired", queue_remaining=0)
+                        if not self.execution:
+                            engine.reset()
                 self.log.write(row)
             if self.preview:
                 self.preview.update(sample, tcp[index:], self.log.fps)
@@ -447,8 +489,8 @@ class PiperShadowStrategy(RolloutStrategy):
                     len(actions),
                     row["geometry_ms"],
                     row["engine_ms"],
-                    elapsed,
-                    status,
+                    row["total_ms"],
+                    row["status"],
                 )
 
     def teardown(self, ctx: RolloutContext) -> None:

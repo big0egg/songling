@@ -1,0 +1,10 @@
+# Optional E10 rollout overlay on lerobot-cuda (Linux, CPython 3.12).
+numpy==2.3.5
+placo==0.9.15
+pin==3.4.0
+eigenpy==3.10.3
+cmeel-boost==1.87.0.1
+cmeel-urdfdom==4.0.1
+cmeel-tinyxml2==10.0.0
+eiquadprog==1.2.9
+coal-library==3.0.1

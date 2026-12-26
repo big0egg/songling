@@ -67,7 +67,7 @@ def _cloud(xyz, colors, center, current, past, future, yaw, status, vectors):
         cv2.polylines(panel, [project(past)], False, YELLOW, 2, cv2.LINE_AA)
     if future is not None and status != "priming":
         path = project(np.vstack([current, future]))
-        color = RED if status == "expired" else BLUE
+        color = RED if status in ("expired", "ik_failed") else BLUE
         cv2.polylines(panel, [path], False, color, 2, cv2.LINE_AA)
         for pt in path[1:]:
             cv2.circle(panel, tuple(pt), 4, color, -1, cv2.LINE_AA)
@@ -136,8 +136,16 @@ def render(sample, tcp, history, center, yaw, hz, scale, gpu, execution=False, *
         f"   Net {network}   Slot {m['total_ms']:.1f} ms   {m['status'].upper()}",
         12,
         2 * H + 46,
-        RED if m["status"] == "expired" else INK,
+        RED if m["status"] in ("expired", "ik_failed") else INK,
     )
+    if "ik_ms" in m:
+        info = f"E10   Placo {m['ik_ms']:.2f} ms"
+        if "ik_mm" in m:
+            info += f"   TCP error {m['ik_mm']:.2f} mm / {m['ik_deg']:.2f} deg"
+        if m.get("dispatch_error"):
+            info += f"   {m['dispatch_error']}"
+        label(frame, info[:112], 12, 2 * H + 68, RED if m.get("dispatch_error") else INK, scale=0.45)
+        return frame
     summary = m["recent_refill_ms"]
     timing = "/".join(f"{summary[k]:.1f}" for k in ("p50", "p95", "p99")) if summary else "-"
     label(

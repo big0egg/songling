@@ -16,8 +16,10 @@ from lerobot.rollout.strategies.piper_shadow import _validate_statistics
 from safetensors.torch import load_file
 
 
-def snapshot(root, mode="absolute", step=20):
+def snapshot(root, mode="absolute", step=20, *, action_key="action_joint"):
     params = {"down_dims": [8, 16, 32], "n_obs_steps": 1}
+    if action_key != "action_joint":
+        params["action_key"] = action_key
     if mode == "relative":
         params["joint_mode"] = mode
     config = FlowDP3Config(**params)
@@ -30,7 +32,7 @@ def snapshot(root, mode="absolute", step=20):
     (root / "run.json").write_text(json.dumps(run))
     stats = {
         name: {"mean": torch.arange(n).float(), "std": torch.ones(n)}
-        for name, n in (("observation.state", 23), ("action", 7))
+        for name, n in (("observation.state", 23), ("action", config.action_dim))
     }
     raw = get_policy_class("flowdp3")(config).state_dict()
     ema = {key: value + 1 for key, value in raw.items()}
@@ -64,6 +66,26 @@ def parse(path, monkeypatch, *, execute=False):
         return cfg
 
     return parse_only()
+
+
+def test_e10_snapshot_uses_ten_action_statistics(tmp_path, monkeypatch):
+    saved = snapshot(tmp_path, action_key="action_ee")
+    cfg = parse(tmp_path / "latest.pt", monkeypatch, execute=True)
+    assert not cfg.robot.allow_motion and cfg.robot.ee_speed_percent == 100
+    assert cfg.robot.home_speed_percent == 10
+    assert cfg.policy.action_key == "action_ee" and cfg.policy.action_dim == 10
+    folder = tmp_path / "last_ema"
+    _validate_statistics(folder, "absolute", "action_ee")
+    with pytest.raises(ValueError, match="action shape"):
+        _validate_statistics(folder, "absolute", "action_joint")
+    with pytest.raises(ValueError, match="absolute TCP"):
+        _validate_statistics(folder, "relative", "action_ee")
+    torch.testing.assert_close(
+        load_file(folder / "model.safetensors"),
+        saved["ema"]["averages"],
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize("mode", ["absolute", "relative"])

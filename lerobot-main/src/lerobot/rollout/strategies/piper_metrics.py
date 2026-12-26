@@ -13,6 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from lerobot.common.piper import ACTION_EE
 from lerobot.datasets.piper.quality import stats
 
 logger = logging.getLogger(__name__)
@@ -32,9 +33,16 @@ METRICS = (
 def summarize(rows: list[dict], overwritten: int) -> dict:
     counts = Counter(r["status"] for r in rows)
     measured = [r for r in rows if r["status"] in ("valid", "expired")]
-    refills = [r for r in measured if r.get("refill", r.get("action_index", 0) == 0)]
+    refills = [
+        r
+        for r in rows
+        if r.get("refill", r["status"] in ("valid", "expired") and r.get("action_index", 0) == 0)
+    ]
     refill_total = stats([r.get("refill_ms", r["total_ms"]) for r in refills])
     latency = {key: stats([r[key] for r in measured if r[key] is not None]) for key in METRICS}
+    ik_times = [r["ik_ms"] for r in rows if "ik_ms" in r]
+    if ik_times:
+        latency["ik_ms"] = stats(ik_times)
     # Waiting between /start commands is neither a dropped frame nor inference time.
     intervals = [
         b["planned_ns"] - a["planned_ns"] for a, b in pairwise(rows) if a.get("segment") == b.get("segment")
@@ -81,9 +89,13 @@ class ShadowLog:
         self.overwritten = 0
         self.on_row = None
         self.stream = None
+        self.ik_stream = None
         self.refill_samples = deque(maxlen=100)
         if compact:
-            return  # The live session writes only four data streams via PiperRecorder.
+            # Keep E10 diagnostics separate from the four physical replay streams.
+            if cfg.policy.action_key == ACTION_EE:
+                self.ik_stream = (self.root / "ik.jsonl").open("x", buffering=1)
+            return
         _save(
             self.root / "metadata.json",
             {
@@ -149,9 +161,33 @@ class ShadowLog:
             self.on_row(row)
         if self.stream is not None:
             self.stream.write(json.dumps(row, allow_nan=False) + "\n")
+        if self.ik_stream is not None and "candidate" in row:
+            keys = (
+                "segment",
+                "planned_ns",
+                "depth_ns",
+                "action_index",
+                "status",
+                "candidate",
+                "candidate_j7",
+                "limited_action",
+                "sent_action",
+                "sent_ns",
+                "submitted_ids",
+                "ik_ms",
+                "ik_mm",
+                "ik_deg",
+                "ik_delta_deg",
+                "total_ms",
+                "dispatch_error",
+            )
+            record = {k: row.get(k) for k in keys}
+            self.ik_stream.write(json.dumps(record, allow_nan=False) + "\n")
         self.count += int(row["status"] in ("valid", "expired"))
 
     def finish(self, robot) -> None:
+        if self.ik_stream is not None:
+            self.ik_stream.close()
         if self.stream is None:
             return
         self.stream.close()

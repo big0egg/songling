@@ -1,4 +1,4 @@
-"""Live D/J7 execution. Only this strategy commits aligned RTC steps to P02."""
+"""Live FlowDP3 execution. Only this strategy commits aligned RTC steps to P02."""
 
 import json
 import math
@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from lerobot.common.piper import STATE_NAMES
+from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, STATE_NAMES
 from lerobot.datasets.piper.synchronizer import PERIOD
 from lerobot.inference import PiperRTCInferenceEngine, RTCInferenceConfig
 from lerobot.processor.piper_geometry.calibration import Workspace
@@ -26,7 +26,7 @@ def validate_execution(cfg: RolloutConfig) -> tuple[Workspace, float]:
     if not cfg.interactive or not isinstance(cfg.inference, RTCInferenceConfig):
         raise ValueError("P02 requires interactive start and guided RTC")
     if cfg.robot.gripper_effort is None:
-        raise ValueError("set gripper_effort explicitly for J7 execution")
+        raise ValueError("set gripper_effort explicitly for PiPER execution")
     workspace, tolerance = validate_policy(cfg)
     folder = Path(cfg.policy.pretrained_path)
     record = folder / "evaluation.json"
@@ -120,7 +120,7 @@ class PiperStrategy(PiperShadowStrategy):
             latest = robot.bus.snapshot()[-1]
             if latest.ns > row["sent_ns"] and not latest.reason:
                 measured = dict(
-                    zip(ctx.data.ordered_action_keys, [*latest.q.tolist(), latest.width], strict=True)
+                    zip(ACTION_NAMES[ACTION_JOINT], [*latest.q.tolist(), latest.width], strict=True)
                 )
                 row.update(
                     response_ns=latest.ns,

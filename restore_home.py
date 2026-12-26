@@ -1,9 +1,10 @@
 """单独回位 P02 六轴。仅连接一台 P02，先按项目说明打开 1 Mbit/s 普通模式 CAN。
 
-python restore_home.py --check      只读显示控制器状态、起点和目标
+python restore_home.py --check      只读检查 3 秒内的关节稳定性和控制器到位状态
 python restore_home.py --mode-only  已使能时输入 MODE，仅请求 CAN MOVE J，不发关节目标
-python restore_home.py              现场输入 HOME 后按需使能并回位
+python restore_home.py              先只读等待最多 30 秒，满足条件后现场输入 HOME 回位
 
+无需起点接近初始位。关节静止但控制器仍报未到位时只观察，不使能、不切模式。
 直接执行一次 MOVE J，没有避障规划。退出不会自动失能或关闭 CAN 接口。
 切换控制模式可能引起运动。程序不会执行复位、解除急停或继续旧轨迹。
 """
@@ -29,6 +30,7 @@ HOME_DEG = np.asarray(HOME_MDEG) / 1000
 SPEED_PERCENT = 10
 ARRIVAL_DEG = 1.0
 START_CHANGE_DEG = 0.5
+START_WAIT_S = 30
 MOVE_TIMEOUT_S = 60
 MODE_TIMEOUT_NS = 2_000_000_000
 MODE_RETRY_NS = 250_000_000
@@ -79,7 +81,7 @@ def angles(q: np.ndarray) -> str:
 def describe(status: bytes, enabled: bool) -> str:
     control = {0: "待机", 1: "CAN"}.get(status[0], f"控制模式 {status[0]}")
     motion = {0: "MOVE P", 1: "MOVE J"}.get(status[2], f"运动模式 {status[2]}")
-    arrival = "已到位" if status[4] == 0 else "未到位"
+    arrival = {0: "已到位", 1: "未到位"}.get(status[4], f"未知到位状态 {status[4]}")
     drives = "六轴已使能" if enabled else "六轴未全部使能"
     return f"{control} / {motion} / {arrival} / {drives}    0x2A1={status.hex(' ')}"
 
@@ -92,18 +94,26 @@ def check_origin(q: np.ndarray, origin: np.ndarray) -> None:
 
 def check_start_now(bus: ControlBus, origin: np.ndarray) -> None:
     """在链路检查之后、实际发帧之前再核对一次起点。"""
-    sample = joint_feedback(bus.snapshot()[-1])
-    if sample.reason or sample.q is None or not np.isfinite(sample.q).all():
-        raise RuntimeError(f"起点反馈不可用 {sample.reason}")
-    check_origin(np.rad2deg(sample.q), origin)
+    samples = [joint_feedback(s) for s in bus.snapshot()]
+    q, reason = PiperFollower.stationary_window(samples)
+    if q is None:
+        raise RuntimeError(f"发指令前未确认停稳，{reason}")
+    check_origin(q, origin)
 
 
-def wait_still(bus: ControlBus, *, dispatch_ns: int | None = None) -> np.ndarray:
-    """等待连续 200 ms 到位且停稳。回位后同时核对每轴实际误差。"""
+def wait_still(
+    bus: ControlBus,
+    *,
+    dispatch_ns: int | None = None,
+    startup_timeout_s: int | None = None,
+) -> np.ndarray:
+    """独立判断关节停稳和控制器到位。仅在两者连续满足 200 ms 时返回。"""
     moving = dispatch_ns is not None
     start = time.monotonic_ns()
-    deadline = start + int((MOVE_TIMEOUT_S if moving else 3) * 1e9)
-    report_at = start + 1_000_000_000
+    timeout_s = MOVE_TIMEOUT_S if moving else (startup_timeout_s or 3)
+    deadline = start + timeout_s * 1_000_000_000
+    report_at = start + (1_000_000_000 if moving else 250_000_000)
+    reported_still = False
     reason = "尚无完整反馈"
     while time.monotonic_ns() < deadline:
         status, enabled, arrived, lost = bus.review_status()
@@ -113,28 +123,51 @@ def wait_still(bus: ControlBus, *, dispatch_ns: int | None = None) -> np.ndarray
             raise RuntimeError("回位途中丢失使能或 CAN MOVE J 模式")
         if status[4] not in (0, 1):
             raise RuntimeError(f"未知到位状态 {status.hex()}")
-        samples = bus.snapshot()
-        latest = joint_feedback(samples[-1])
+        samples = [joint_feedback(s) for s in bus.snapshot()]
+        latest = samples[-1]
         if latest.reason or latest.q is None:
             raise RuntimeError(f"关节反馈不可用 {latest.reason}")
-        if moving and time.monotonic_ns() >= report_at:
+        now = time.monotonic_ns()
+        if moving and now >= report_at:
             print("当前", angles(np.rad2deg(latest.q)), flush=True)
-            report_at = time.monotonic_ns() + 1_000_000_000
-        if status[4] == 0 and arrived:
-            since = max(start, arrived)
-            recent = [joint_feedback(s) for s in samples if s.ns >= since]
-            q, reason = PiperFollower.stationary_window(recent, since)
-            if q is not None:
-                if not moving or all(
-                    np.max(np.abs(np.rad2deg(s.q) - HOME_DEG)) <= ARRIVAL_DEG
-                    for s in recent
-                    if s.ns >= latest.ns - 200_000_000
-                ):
-                    return q
-                reason = f"反馈与目标相差超过 {ARRIVAL_DEG:g}°，当前 {angles(q)}"
+            report_at = now + 1_000_000_000
+
+        # 0x2A1 的运动状态描述上个目标。即使它是 01，也独立检查实测速度和角度。
+        q, unstable = PiperFollower.stationary_window(samples, start)
+        if q is None:
+            reason = f"关节未确认停稳，{unstable}"
+        elif status[4] != 0 or not arrived:
+            reason = "关节已停稳，但控制器未确认到位，无法确认旧规划已结束"
+        elif (
+            arrived > start
+            and PiperFollower.stationary_window(samples, arrived)[0] is None
+        ):
+            reason = "等待到位和停稳连续保持 200 ms"
+        elif moving and any(
+            np.max(np.abs(np.rad2deg(s.q) - HOME_DEG)) > ARRIVAL_DEG
+            for s in samples
+            if s.ns >= latest.ns - 200_000_000
+        ):
+            reason = f"反馈与目标相差超过 {ARRIVAL_DEG:g}°，当前 {angles(q)}"
         else:
-            reason = "控制器仍报未到位"
+            return q
+
+        if startup_timeout_s is not None and (
+            now >= report_at or (q is not None and not reported_still)
+        ):
+            current = np.rad2deg(latest.q)
+            print(f"只读等待，{reason}。{describe(status, enabled)}", flush=True)
+            print(
+                f"当前 {angles(current)}，到初始位变化 {angles(HOME_DEG - current)}",
+                flush=True,
+            )
+            report_at = now + 5_000_000_000
+            reported_still = q is not None
         time.sleep(0.005)
+    if startup_timeout_s is not None:
+        raise TimeoutError(
+            f"只读等待 {timeout_s} 秒超时，{reason}。未发送指令，请按现场规程接管。"
+        )
     raise TimeoutError(f"未确认到位并停稳，{reason}")
 
 
@@ -254,8 +287,12 @@ def request_move_j(
 
 def restore(bus: ControlBus, *, check_only: bool, mode_only: bool = False) -> None:
     print("初始状态", describe(*bus.status()))
-    origin = wait_still(bus)
-    status, enabled = bus.status()
+    timeout_s = 3 if check_only or mode_only else START_WAIT_S
+    origin = wait_still(bus, startup_timeout_s=timeout_s)
+    status, enabled, arrived, _ = bus.review_status()
+    if status[4] or not arrived:
+        raise RuntimeError("起点复核时失去到位标志，未发送指令")
+    print("关节已停稳", describe(status, enabled))
     print("当前", angles(origin))
     if not mode_only:
         print("目标", angles(HOME_DEG), f"MOVE J 速度 {SPEED_PERCENT}%")
@@ -281,7 +318,7 @@ def restore(bus: ControlBus, *, check_only: bool, mode_only: bool = False) -> No
         return
 
     check_origin(wait_still(bus), origin)
-    if bus.status() != (status, enabled):
+    if bus.review_status()[:3] != (status, enabled, arrived):
         raise RuntimeError("确认期间控制器状态发生变化，已取消")
     if not enabled:
         enable_once(bus, frames[0], origin)

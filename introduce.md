@@ -150,7 +150,7 @@ python -m lerobot.scripts.piper_replay --task_id 0 --export
 
 ### 2.2 训练 D/J7
 
-正式推理使用单帧 D/J7。模型读取 23 维状态和 2,048 个相对夹爪中心的矢量点，一次预测从当前帧开始的 16 步关节角与夹爪开度。
+本节以单帧 D/J7 为例。模型读取 23 维状态和 2,048 个相对夹爪中心的矢量点，一次预测从当前帧开始的 16 步关节角与夹爪开度。
 
 默认留出 `episode_000002` 验证，其余示教用于训练。两侧各需至少一个连续 16 帧的窗口。更换验证轨迹用 `--val-recordings episode_000005`。
 
@@ -168,7 +168,7 @@ python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joi
 |---|---|---|
 | `--task-id` | `0` 抓取放置、`1` 堆叠、`2` 开抽屉 | `0` |
 | `--ablation` | 选一组。`A` 基座 XYZ + PointNet++，`B` 相对夹爪的位移和距离 + PointNet++，`C` 基座 XYZ + 关系编码器，`D` 相对夹爪的位移和距离 + 关系编码器。真机执行选 `D` | `D` |
-| `--action-key` | `action_joint` 为 J7（六关节角和夹爪开度），`action_ee` 为 E10（末端位置 3 维、旋转 6 维和夹爪开度）。当前真机只用 J7 | `action_joint` |
+| `--action-key` | `action_joint` 为 J7（六关节角和夹爪开度），`action_ee` 为 E10（末端位置 3 维、旋转 6 维和夹爪开度）。E10 只支持绝对位姿 | `action_joint` |
 | `--joint-mode` | `absolute` 绝对关节角，`relative` 相对窗口起点的关节角偏移。**仅 `action_joint` 可选 `relative`**，夹爪始终用绝对开度 | `absolute`，本例显式选 `relative` |
 | `--device` | `cuda` 使用 GPU（ROCm 和 NVIDIA 都填这个），`cpu` 用于 CPU 测试 | `cuda` |
 | `--batch-size` | 正整数，每步训练的窗口数。显存不足时可减小 | `80` |
@@ -263,7 +263,7 @@ python scripts/summarize_ablation.py outputs/ablation/pick_place/J7 --groups A B
 
 ### 3.1 选择权重，核对单臂接线
 
-在 NVIDIA 笔记本上选择与当前标定匹配的 D/J7 权重。下方使用本机已有的训练结果。使用第 2 节新训练的模型时，两台机器先同步代码，再把 `RUN` 换成传回的目录，例如 `outputs/pick_place-D-J7-REL-seed42`。推理自动读取权重中的动作模式。相对模型会给整段预测加回起始实测关节角，RTC 用新观测重新计算旧动作块剩余目标的相对量。下发给机械臂的始终是绝对 J7 目标。
+在 NVIDIA 笔记本上选择与当前标定匹配的 D 组权重。推理从权重自动识别 J7、J7-REL 或 E10。J7-REL 用起始实测角还原绝对目标，RTC 用新观测重新计算剩余目标的相对量。E10 在当前步出队时用 Placo 做一次逆解。驱动始终接收绝对 J7。
 
 ```bash
 cd /home/mecx/songling
@@ -286,6 +286,15 @@ ip -details -statistics link show dev can0
 
 也可直接填 `POLICY="$RUN/last_ema"`。同目录有 `latest.pt` 时会核对缓存。真机执行要求 `metrics.jsonl` 中有该断点**同一步**的 `val/action_mse`，转换时会写入 `last_ema/evaluation.json`。缺少对应验证记录时仅可预览。跨机器使用已转换的模型只需复制 `run.json` 和完整的 `last_ema/`。
 
+**使用 E10**　完成上面的环境设置后，执行下方命令切换到 [Placo 环境](environments/README.md#e10-本地逆解) 和末端权重。首次安装见链接。J7 用户可跳过。
+
+```bash
+source .venv-piper-ik/bin/activate
+RUN=outputs/pick_place-D-ee-abs-seed42
+POLICY="$RUN/latest.pt"  # 或 "$RUN/best_ema"
+command -v lerobot-rollout
+```
+
 **以下命令仅用于单独连接 P02。** 确认 P01 未接入、没有其他控制程序。接口为 `DOWN` 时执行下方命令。若已开启，确认状态为 `UP`、`ERROR-ACTIVE`、1 Mbit/s，且当前模式不含 `LISTEN-ONLY`。
 
 ```bash
@@ -304,6 +313,8 @@ sudo ip link set dev can0 type can bitrate 1000000 listen-only off &&
 
 [Guided RTC 预览](configs/inference/piper_flowdp3_rtc.yaml) 读取相机和 P02 反馈，不使能、不回位、不发送动作。
 
+预览和真机默认采用 **16/12/4**。每次预测 16 步，队列剩 4 步时请求新预测，用旧队列的这 4 步引导新动作块。控制频率为 10 Hz，通常每 12 步（1.2 秒）重规划一次。推理延迟增大时，RTC 可能提前请求，实际执行步数会随时序变化。
+
 ```bash
 lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
   --policy.path="$POLICY" --robot.single_arm=true --duration=60
@@ -311,7 +322,7 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
 
 | 预览参数 | 可填值与默认行为 |
 |---|---|
-| `--config_path` | 两份只预测配置任选其一。`configs/inference/piper_flowdp3_rtc.yaml` 为 Guided RTC（D/J7），[configs/inference/piper_flowdp3.yaml](configs/inference/piper_flowdp3.yaml) 为同步预测（B/J7 或 D/J7）。均要求单帧、2,048 个矢量点、10 Hz。 |
+| `--config_path` | 两份只预测配置任选其一。`configs/inference/piper_flowdp3_rtc.yaml` 为 Guided RTC（D 组），[configs/inference/piper_flowdp3.yaml](configs/inference/piper_flowdp3.yaml) 为同步预测（B 或 D 组）。均要求单帧、2,048 个矢量点、10 Hz。 |
 | `--policy.path` | 用第 3.1 节的 `"$POLICY"` 覆盖 YAML 默认路径。绝对或相对模式随权重读取，无需添加训练参数 `--joint-mode`。 |
 | `--robot.single_arm` | `true` 表示只接 P02 且 CAN 为正常模式（本例），`false` 为只听模式（预览默认值，要求 `LISTEN-ONLY`）。两种预览都不发送动作。 |
 | `--duration` | 每轮预测的时长上限，填有限的非负秒数。`60` 表示 60 秒，默认 `0` 表示不限时。 |
@@ -330,7 +341,7 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
 | `--strategy.warmup` | 正整数，正式预测前的预热次数，默认 `5`。 |
 | `--strategy.visualize`、`--strategy.gpu_geometry`、`--strategy.use_cudnn` | 各填 `true` 或 `false`，依次控制四画面窗口、GPU 几何处理和 cuDNN。配置依次为 `true`、`true`、`false`。按本文窗口按键操作时保留可视化。 |
 | `--strategy.cuda_graphs` | 同步预测配置为 `true`，可设为 `false`。Guided RTC 必须为 `false`。 |
-| `--inference.queue_threshold`、`--inference.rtc.execution_horizon` | RTC 队列阈值和前缀步数，默认分别为 `11` 和 `6`。均为正整数，须满足 `1 ≤ 前缀步数 ≤ 队列阈值 < 16`。 |
+| `--inference.queue_threshold`、`--inference.rtc.execution_horizon` | RTC 队列阈值和引导前缀长度，默认均为 `4` 步。均为正整数，须满足 `1 ≤ 前缀步数 ≤ 队列阈值 < 16`。 |
 | `--inference.rtc.prefix_attention_schedule` | 控制前缀过渡区间的引导权重。`ZEROS` 在该区间取零，`ONES` 取一，`LINEAR` 线性衰减，`EXP` 指数衰减。配置为 `EXP`。 |
 | `--inference.rtc.max_guidance_weight` | 引导权重上限，填有限正数，配置为 `10.0`。 |
 
@@ -339,6 +350,14 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
 单击四画面窗口，按 **空格** 开始预测，每轮最多 60 秒。**R** 清空队列并返回等待，**Q** 退出。
 
 查看 `data/inference/shadow_*/summary.json`，核对 `link.tx_delta` 为 0，检查漏帧和超时计数 `missing_slots`、`expired_slots`。只做预览时直接跳到[结束与回放](#playback)。
+
+**E10 检查**　蓝线是模型预测的夹爪中心轨迹。RTC 的 16 步和引导前缀均保留 10 维。启动时，程序根据工作区 `T_E_G` 的平移和旋转，在 [URDF](configs/robot/piper_description/piper_no_gripper.urdf) 的临时副本里将夹爪中心 `gripper_tcp` 固定到 `link6`。
+
+每次动作出队时，程序以本帧实测角为中心，用 URDF 速度上限乘以 0.1 秒得到各轴单步范围（J1–J5 约 ±28.648°，J6 约 ±17.189°）。该范围与 SDK、URDF 关节限位取交集，按 0.001° 向内取整。Placo 在这个范围内联合求解六轴角度，所有迭代共用同一范围。下一帧根据新反馈重新计算，不补走上一步的差额。
+
+下发前，程序复核量化后的关节变化量，并用正解核对夹爪中心位姿。**无可用角度范围、单步变化超限、位置残差超过 10 mm 或旋转残差超过 5° 时，均拒绝该步**。真机零点、标定和运动跟踪误差另计。这项检查不能验证实际定位精度或避障。
+
+若 `status.ik_failed` 非零，先看 `predictions.jsonl` 的 `dispatch_error`、`ik_mm`、`ik_deg` 和 `ik_delta_deg`。只预测会清队列重新取样。正式执行会中止本轮并请求停止，不重发旧目标。**本机这组 E10 权重在归档验证中出现过拒绝，先排查再考虑真机执行。**
 
 <a id="piper-execution"></a>
 
@@ -349,10 +368,10 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
 | 阶段 | 当前配置 |
 |---|---|
 | 启动或按 R 回位 | 速度 10%，J1–J6 为 `[-0.3, 0, -0.6, -3.8, 12.6, 0]°`，到位后夹爪调至 5 mm |
-| 按空格开始推理 | MOVE J 位置速度模式，速度比例 100%，Guided RTC 按 10 Hz 下发 |
+| 按空格开始推理 | MOVE J 位置速度模式，J7、J7-REL 和 E10 均为 100%，Guided RTC 按 10 Hz 下发 |
 | 推理与回位共用 | 夹爪力矩参数 1000（1.0 N·m） |
 
-**推理时 100% 的速度比例会生效。** 录制使用[松灵高跟随模式](https://github.com/agilexrobotics/piper_sdk/blob/master/asserts/double_piper.MD)，该模式忽略速度比例。两边字段相同，实际运动速度可能不同。
+**推理时速度比例会生效。** 录制使用[松灵高跟随模式](https://github.com/agilexrobotics/piper_sdk/blob/master/asserts/double_piper.MD)，该模式忽略速度比例。两边字段相同，实际运动速度可能不同。
 
 <details>
 <summary>已确认现场条件后，展开真机启动命令（会运动）</summary>
@@ -364,13 +383,14 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_execute.yaml \
 
 | 真机执行参数 | 可填值与当前执行配置 |
 |---|---|
-| `--config_path` | 本步使用 `configs/inference/piper_flowdp3_execute.yaml`，要求交互式 Guided RTC 和 D/J7 权重。只预览请用第 3.2 节的命令。 |
+| `--config_path` | 本步使用 `configs/inference/piper_flowdp3_execute.yaml`，要求交互式 Guided RTC 和 D 组权重。只预览请用第 3.2 节的命令。 |
 | `--policy.path` | 沿用已通过预览的 `"$POLICY"`。若预览后同步了新的断点，先重新预览。 |
 | `--robot.allow_motion` | `false`（默认）拒绝启动真机执行。**`true` 授权运动，按当前配置启动时就会回位**。 |
 | `--robot.single_arm` | 布尔值。真机配置已设为 `true`，要求只接 P02 且 CAN 正常收发。`false` 会拒绝执行。 |
 | `--strategy.task_id`、`--duration` | 任务填 `0` 抓取放置（默认）、`1` 堆叠、`2` 开抽屉，与权重一致。时长填非负有限秒数，默认 `0` 不限时，正数到时按正常结束流程处理。 |
 | `--robot.interface`、`--robot.workspace`、`--robot.output` | 分别填 CAN 接口名、标定 JSON 和归档根目录。默认 `can0`、`data/runs/v03/workspace.json`、`data/inference`。与预览保持一致。 |
-| `--robot.speed_percent`、`--robot.home_speed_percent` | MOVE J 推理速度和回位速度，各填 `1` 到 `100` 的整数百分比，执行配置分别为 `100` 和 `10`。 |
+| `--robot.speed_percent`、`--robot.home_speed_percent` | J7 推理速度和各模式回位速度，各填 `1` 到 `100` 的整数百分比，执行配置分别为 `100` 和 `10`。 |
+| `--robot.ee_speed_percent` | E10 推理单独使用，填 `1` 到 `100` 的整数百分比，执行配置为 `100`。 |
 | `--robot.gripper_effort` | 推理和回位共用，填 `0` 到 `5000` 的整数，每单位 0.001 N·m。执行配置为 `1000`，不可留空。 |
 | `--robot.home_on_start` | `true` 启动时回位（当前配置），`false` 跳过启动回位。按 R 回位仍使用配置的目标。 |
 | `--robot.home_joint_deg`、`--robot.home_gripper_width_mm` | 回位目标须成对设置。前者按 J1–J6 填六个有限角度，例如 `'[-0.3,0,-0.6,-3.8,12.6,0]'`，单位为度。后者填非负毫米数，当前为 `5`。均须在 SDK 限位内。 |
@@ -386,8 +406,11 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_execute.yaml \
 **一轮操作**　等“等待开始” → 空格开始 → 空格正常结束 → 等“标记结果” → S 成功或 F 失败 → 确认回程安全后按 R → 等“等待开始”再开下一轮。
 
 - **空格** 正常结束时停止取新动作，机械臂仍会执行最后一个目标。出现“复核停稳”时，等提示解除后再按键。
+- **启动或 R 回位完成后**，若到位标志波动，界面进入“等待停稳”（`SETTLING`）。程序只读复核，最多等 5 秒。重新到位并连续停稳 200 ms、位姿仍在容差内时恢复 `READY`，需要重新按空格。等待期间的按键不会排队。位置超差仍需按 R，复核超时、失去使能或控制模式异常会锁定。
 - **P 或窗口失焦** 请求暂停。确认已暂停后，按 P 继续，或按 R 放弃本轮并回位。切回窗口不会自动继续。**P 不能代替急停。**
 - **Q / Esc** 退出。若显示“动作锁定”，停止尝试恢复或回位，按现场规程接管。退出程序和关闭 CAN 都不会自动让机械臂失能。
+
+回位和锁定日志保存在 `data/inference/execution_*/motion.jsonl`，可按 `last_episode` 查找最近一轮，核对关节和夹爪的发送与确认时间、状态反馈和锁定原因。已标记的实验结果保持不变。
 
 <a id="playback"></a>
 
@@ -422,6 +445,8 @@ python -m visual
 | `--output` | 导出时填尚不存在的 `.html` 文件路径，例如 `visual/outputs/trial_003.html`。省略则在 `visual/outputs/` 自动命名。 |
 
 真机实验保存在 `data/inference/task_000_pick_place/episode_XXXXXX/`。用 `metadata.json` 查看结果，用 `frames.parquet` 对照观测状态和已提交的动作目标。两者时间戳不同，目标值不代表实际到位。播放器从 RGB、深度和状态重建四画面，单帧绘图见 [paint](paint/README.md)。
+
+E10 回放仍记录实际提交的 7 维动作。用 `planned_ns` 对照 `data/inference/execution_*/ik.jsonl` 中的原始 10 维 `candidate`、逆解 `candidate_j7`、量化结果 `limited_action` 和已发送的 `sent_action`。
 
 <a id="single-frame-benchmark"></a>
 

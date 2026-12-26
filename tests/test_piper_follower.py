@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from lerobot.common.piper import STATE
+from lerobot.common.piper import ACTION_EE, ACTION_JOINT, ACTION_NAMES, STATE
 from lerobot.configs import parser
 from lerobot.datasets.piper.sampling import ActionSampling
 from lerobot.inference import PiperRTCInferenceEngine, RTCInferenceConfig
@@ -26,6 +26,12 @@ from lerobot.robots.piper import (
     PiperSDKLimits,
 )
 from lerobot.robots.piper.control_bus import ControlBus
+from lerobot.robots.piper.robot_kinematic_processor import (
+    MAX_TCP_RESIDUAL_DEG,
+    MAX_TCP_RESIDUAL_MM,
+    PiperIKError,
+    PiperInverseKinematics,
+)
 from lerobot.robots.piper.stream import Cycle
 from lerobot.rollout import RolloutConfig, build_rollout_context, create_strategy
 from lerobot.rollout.configs import PiperShadowStrategyConfig, PiperStrategyConfig
@@ -283,12 +289,21 @@ def test_reject_external_commands_and_controller_faults(key, data):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "key, failure",
+    [
+        (ACTION_JOINT, None),
+        (ACTION_EE, None),
+        (ACTION_EE, "unreachable"),
+        (ACTION_EE, "late"),
+    ],
+)
+def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch, key, failure):
     """Through the public loader, RTC and unmodified send_action, using only simulated IO."""
     # draccus keeps YAML paths globally. Do not replace the next test's in-memory policy.
     monkeypatch.setattr(parser, "_config_path_args", {})
     monkeypatch.setattr(parser, "_config_yaml_overrides", {})
-    from lerobot.processor.piper_geometry.calibration import digest
+    from lerobot.processor.piper_geometry.calibration import Workspace, digest
     from test_piper_recording import fixture_workspace
 
     profile = fixture_workspace().profile
@@ -307,6 +322,7 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
     folder = tmp_path / "best_ema"
     params = {
         "ablation": "D",
+        "action_key": key,
         "n_obs_steps": 1,
         "down_dims": [8, 16, 32],
         "num_inference_steps": 2,
@@ -315,8 +331,18 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
     get_policy_class("flowdp3")(config).save_pretrained(folder)
     stats = {
         k: {"mean": torch.zeros(n), "std": torch.ones(n)}
-        for k, n in [(STATE, 23), ("action", 7)]
+        for k, n in [(STATE, 23), ("action", config.action_dim)]
     }
+    if key == ACTION_EE:
+        pytest.importorskip("placo")
+        # Bound the random fixture to a reachable TCP near the observed pose.
+        pose = Workspace(profile).target_pose(np.deg2rad([0, 1, -1, 0, 10, 0]))
+        if failure == "unreachable":
+            pose[2] = 3.0
+        stats["action"] = {
+            "mean": torch.tensor([*pose, 0.005], dtype=torch.float32),
+            "std": torch.full((10,), 1e-7),
+        }
     pre, post = make_pre_post_processors(config, dataset_stats=stats)
     pre.save_pretrained(folder)
     post.save_pretrained(folder)
@@ -394,12 +420,16 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
         robot.sample = Observation(
             row, state=np.zeros(23, np.float32), vectors=np.zeros((2048, 4), np.float32)
         )
+        if key == ACTION_EE:
+            robot.sample.state[:6] = np.deg2rad([0, 1, -1, 0, 10, 0])
         return {}
 
     monkeypatch.setattr(PiperFollower, "connect", connect)
     monkeypatch.setattr(PiperFollower, "get_observation", observe)
     ctx = build_rollout_context(cfg, Event())
     robot = ctx.hardware.robot_wrapper.inner
+    assert ctx.data.ordered_action_keys == list(ACTION_NAMES[key])
+    assert tuple(robot.action_features) == KEYS
     strategy = create_strategy(cfg.strategy)
     try:
         strategy.setup(ctx)
@@ -419,7 +449,23 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
         )
         assert int.from_bytes(home[-1][1][:4], "big") == 5000
         home_count = len(home)
-        strategy.run(ctx)
+        if failure:
+            if failure == "late":
+                solve = PiperInverseKinematics._solve
+
+                def late(*args):
+                    result = solve(*args)
+                    time.sleep(0.11)
+                    return result
+
+                monkeypatch.setattr(PiperInverseKinematics, "_solve", late)
+            with pytest.raises(TimeoutError if failure == "late" else PiperIKError):
+                strategy.run(ctx)
+            assert not ctx.policy.inference.action_queue.qsize()
+            assert [k for k, _ in robot.bus.packets[home_count:]] == [0x151]
+        else:
+            strategy.run(ctx)
+        assert robot.bus.packets[home_count][1][2] == 100
         packets = len(robot.bus.packets)
     finally:
         strategy.teardown(ctx)
@@ -429,12 +475,23 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch):
         for l in (robot.root / "predictions.jsonl").read_text().splitlines()
     ]
     sent = [r for r in rows if "sent_action" in r]
+    if failure:
+        assert not sent and rows[-1]["dispatch_error"]
+        assert rows[-1]["status"] == ("expired" if failure == "late" else "ik_failed")
+        return
     assert (
         len(sent) >= 8
         and 4 * len(sent) + 1 + home_count == packets
         and rows[0]["status"] == "waiting"
     )
     for r in sent:
+        assert len(r["candidate"]) == config.action_dim
+        if key == ACTION_EE:
+            assert len(r["actions"]) == 16 and len(r["actions"][0]) == 10
+            assert len(r["candidate_j7"]) == 7 and len(r["feedback_action"]) == 7
+            assert r["ik_mm"] <= MAX_TCP_RESIDUAL_MM
+            assert r["ik_deg"] <= MAX_TCP_RESIDUAL_DEG
+            assert r["ik_ready_ns"] <= r["send_ns"] < r["deadline_ns"]
         assert r["dispatch_allowed"] and r["response_ns"] > r["sent_ns"]
         assert list(r["sent_action"].values()) == pytest.approx(r["limited_action"])
         assert r["submitted_ids"] == [0x155, 0x156, 0x157, 0x159]
