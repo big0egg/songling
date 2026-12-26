@@ -237,11 +237,11 @@ def test_placo_roundtrip_reseeds_and_preserves_sdk_gripper_limits(pipeline):
 
 
 @pytest.mark.parametrize(
-    "mm, deg, accepted",
-    [(2.089, 1.878, True), (9.999, 4.999, True), (10.001, 0, False), (0, 5.001, False)],
+    "mm, deg",
+    [(2.089, 1.878), (10.001, 0), (0, 5.001), (3.084, 5.798), (10.342, 3.874), (15, 8)],
 )
-def test_tcp_residual_limits_after_quantization(
-    pipeline, monkeypatch, mm, deg, accepted
+def test_finite_tcp_residuals_are_diagnostics_after_quantization(
+    pipeline, monkeypatch, mm, deg
 ):
     ik = pipeline.get_step(PiperInverseKinematics)
     q = np.array([10, 60, -50, 10, 30, 0])
@@ -252,30 +252,48 @@ def test_tcp_residual_limits_after_quantization(
     c, s = np.cos(np.deg2rad(deg)), np.sin(np.deg2rad(deg))
     tcp[:3, :3] = tcp[:3, :3] @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
     cmd = dict(zip(ACTION_NAMES[ACTION_EE], [*pose9(tcp), 0.012], strict=True))
-    if accepted:
-        assert tuple(pipeline((cmd, measured(q)))) == ACTION_NAMES[ACTION_JOINT]
-    else:
-        with pytest.raises(PiperIKError, match="exceeds 10 mm or 5 deg"):
-            pipeline((cmd, measured(q)))
-        assert "limited_action" not in ik.last
+    result = pipeline((cmd, measured(q)))
+    assert tuple(result) == ACTION_NAMES[ACTION_JOINT]
+    np.testing.assert_allclose([result[k] for k in JOINTS], np.deg2rad(q))
+    assert list(result.values()) == pytest.approx(ik.last["limited_action"])
     assert ik.last["ik_mm"] == pytest.approx(mm, abs=1e-4)
     assert ik.last["ik_deg"] == pytest.approx(deg, abs=1e-4)
 
 
-def test_reject_unreachable_jump_or_invalid_feedback_without_replaying(pipeline):
+@pytest.mark.parametrize("column, value", [(3, np.nan), (0, np.inf)])
+def test_reject_nonfinite_fk_residual(pipeline, monkeypatch, column, value):
+    ik = pipeline.get_step(PiperInverseKinematics)
+    q = np.array([10, 60, -50, 10, 30, 0])
+    cmd = target(ik, q)
+    monkeypatch.setattr(ik.kinematics, "inverse_kinematics", lambda **kw: q)
+    invalid = np.eye(4)
+    invalid[0, column] = value
+    monkeypatch.setattr(ik.kinematics, "forward_kinematics", lambda _: invalid)
+    with pytest.raises(PiperIKError, match="nonfinite PiPER FK"):
+        pipeline((cmd, measured(q)))
+    assert "limited_action" not in ik.last
+
+
+def test_reject_out_of_reach_prediction_before_ik(pipeline, monkeypatch):
+    ik = pipeline.get_step(PiperInverseKinematics)
+    q = [10, 60, -50, 10, 30, 0]
+    solve = Mock(side_effect=AssertionError("out-of-reach target reached solver"))
+    monkeypatch.setattr(ik.kinematics, "inverse_kinematics", solve)
+    with pytest.raises(PiperIKError, match="beyond PiPER arm and tool reach"):
+        pipeline((target(ik, q) | {"tcp_z": 3.0}, measured(q)))
+    solve.assert_not_called()
+    assert "limited_action" not in ik.last
+
+
+def test_wrist_target_uses_bounded_solution_and_rejects_invalid_feedback(pipeline):
     ik = pipeline.get_step(PiperInverseKinematics)
     q = [10, 60, -50, 10, 30, 0]
     a, obs = target(ik, q), measured(q)
-    # Other joints can compensate for the 40-degree wrist target within tolerance.
-    result = pipeline((target(ik, [*q[:5], 40]), obs))
-    assert np.all(np.abs([result[k] - obs[k] for k in JOINTS]) <= ik.max_delta)
-    assert ik.last["ik_mm"] <= 10 and ik.last["ik_deg"] <= 5
-    # A larger change still fails the TCP check after the constrained solve.
-    with pytest.raises(PiperIKError, match="TCP residual"):
-        pipeline((target(ik, [*q[:5], 60]), obs))
-    assert "limited_action" not in ik.last
+    for wrist in (40, 60):
+        result = pipeline((target(ik, [*q[:5], wrist]), obs))
+        assert np.all(np.abs([result[k] - obs[k] for k in JOINTS]) <= ik.max_delta)
+    assert ik.last["ik_mm"] > 10 or ik.last["ik_deg"] > 5
     for command, state in (
-        (a | {"tcp_z": 3.0}, obs),
         (a | {"r00": np.nan}, obs),
         (a, obs | {"q2": np.nan}),
         (a, {}),

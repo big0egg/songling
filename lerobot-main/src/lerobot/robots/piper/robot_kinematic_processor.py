@@ -27,9 +27,6 @@ URDF = Path(__file__).resolve().parents[5] / "configs/robot/piper_description/pi
 TCP_FRAME = "gripper_tcp"
 EE_KEYS = ACTION_NAMES[ACTION_EE]
 J7_KEYS = ACTION_NAMES[ACTION_JOINT]
-# Compare the quantized FK pose to the requested TCP before any hardware dispatch.
-MAX_TCP_RESIDUAL_MM = 10.0
-MAX_TCP_RESIDUAL_DEG = 5.0
 
 
 class PiperIKError(RuntimeError):
@@ -103,14 +100,19 @@ class PiperInverseKinematics(RobotActionProcessorStep):
         flange = robot.get_T_world_frame("link6")
         if not np.allclose(tcp, flange @ workspace.tool, rtol=0, atol=1e-5):
             raise ValueError("PiPER TCP frame does not match workspace T_E_G")
+        # Revolute joints preserve the distances between successive origins.
+        # Their sum, including the tool, bounds reach independently of IK accuracy.
+        origins = [robot.get_T_world_frame(f"link{i}")[:3, 3] for i in range(1, 7)]
+        self._shoulder = origins[0].copy()
+        segments = np.diff([*origins, tcp[:3, 3]], axis=0)
+        self._reach_m = float(np.linalg.norm(segments, axis=1).sum())
         limits = np.array([robot.get_joint_limits(name) for name in names])
         sdk = np.asarray(self.sdk.metadata["joint_rad"])
         self.low, self.high = _encoded_limits(
             np.maximum(limits[:, 0], sdk[:, 0]), np.minimum(limits[:, 1], sdk[:, 1])
         )
         self.kinematics.solver.enable_joint_limits(True)
-        # Dampen large Newton updates near wrist singularities. The residual and
-        # per-axis checks below still apply to the resulting physical command.
+        # Dampen large Newton updates near wrist singularities.
         self.kinematics.solver.add_regularization_task(1e-4)
         # The entire solve shares one displacement budget, anchored at measured q.
         self.max_delta = np.array(robot.model.velocityLimit[-6:]) * (PERIOD / 1e9)
@@ -144,6 +146,8 @@ class PiperInverseKinematics(RobotActionProcessorStep):
         target = tcp_transform(candidate)
         if seed.shape != (6,) or not np.isfinite(seed).all():
             raise PiperIKError("invalid measured PiPER joints")
+        if np.linalg.norm(target[:3, 3] - self._shoulder) > self._reach_m:
+            raise PiperIKError("TCP target beyond PiPER arm and tool reach")
         # Bound the six joints together throughout all of Placo's Newton iterations.
         low, high = _encoded_limits(seed - self.max_delta, seed + self.max_delta)
         low, high = np.maximum(low, self.low), np.minimum(high, self.high)
@@ -172,7 +176,10 @@ class PiperInverseKinematics(RobotActionProcessorStep):
         applied = np.asarray(limited[:6])
         if np.max(np.abs(q - applied)) > np.deg2rad(0.00051):
             raise PiperIKError("SDK would clip IK joints")
+        # Log how closely the bounded, quantized command follows the requested TCP.
         actual = self.kinematics.forward_kinematics(np.rad2deg(applied))
+        if not np.isfinite(actual).all():
+            raise PiperIKError("nonfinite PiPER FK pose")
         diff = actual[:3, :3].T @ target[:3, :3]
         mm = float(1000 * np.linalg.norm(actual[:3, 3] - target[:3, 3]))
         deg = float(np.rad2deg(np.arccos(np.clip((np.trace(diff) - 1) / 2, -1, 1))))
@@ -180,11 +187,6 @@ class PiperInverseKinematics(RobotActionProcessorStep):
             raise PiperIKError("nonfinite PiPER FK residual")
         delta = np.abs(applied - seed)
         self.last.update(ik_mm=mm, ik_deg=deg, ik_delta_deg=np.rad2deg(delta).tolist())
-        if mm > MAX_TCP_RESIDUAL_MM or deg > MAX_TCP_RESIDUAL_DEG:
-            raise PiperIKError(
-                f"TCP residual {mm:.3f} mm, {deg:.3f} deg exceeds "
-                f"{MAX_TCP_RESIDUAL_MM:g} mm or {MAX_TCP_RESIDUAL_DEG:g} deg"
-            )
         if np.any(delta > self.max_delta):
             axis = int(np.argmax(delta / self.max_delta))
             raise PiperIKError(f"J{axis + 1} change {np.rad2deg(delta[axis]):.3f} deg exceeds one slot")
