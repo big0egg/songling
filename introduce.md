@@ -349,8 +349,10 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
 | 阶段 | 当前配置 |
 |---|---|
 | 启动或按 R 回位 | 速度 10%，J1–J6 为 `[-0.3, 0, -0.6, -3.8, 12.6, 0]°`，到位后夹爪调至 5 mm |
-| 按空格开始推理 | MOVE J 位置速度模式，速度 50%，Guided RTC 按 10 Hz 下发 |
+| 按空格开始推理 | MOVE J 位置速度模式，速度比例 100%，Guided RTC 按 10 Hz 下发 |
 | 推理与回位共用 | 夹爪力矩参数 1000（1.0 N·m） |
+
+**推理时 100% 的速度比例会生效。** 录制使用[松灵高跟随模式](https://github.com/agilexrobotics/piper_sdk/blob/master/asserts/double_piper.MD)，该模式忽略速度比例。两边字段相同，实际运动速度可能不同。
 
 <details>
 <summary>已确认现场条件后，展开真机启动命令（会运动）</summary>
@@ -368,7 +370,7 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_execute.yaml \
 | `--robot.single_arm` | 布尔值。真机配置已设为 `true`，要求只接 P02 且 CAN 正常收发。`false` 会拒绝执行。 |
 | `--strategy.task_id`、`--duration` | 任务填 `0` 抓取放置（默认）、`1` 堆叠、`2` 开抽屉，与权重一致。时长填非负有限秒数，默认 `0` 不限时，正数到时按正常结束流程处理。 |
 | `--robot.interface`、`--robot.workspace`、`--robot.output` | 分别填 CAN 接口名、标定 JSON 和归档根目录。默认 `can0`、`data/runs/v03/workspace.json`、`data/inference`。与预览保持一致。 |
-| `--robot.speed_percent`、`--robot.home_speed_percent` | MOVE J 推理速度和回位速度，各填 `1` 到 `100` 的整数百分比，执行配置分别为 `50` 和 `10`。 |
+| `--robot.speed_percent`、`--robot.home_speed_percent` | MOVE J 推理速度和回位速度，各填 `1` 到 `100` 的整数百分比，执行配置分别为 `100` 和 `10`。 |
 | `--robot.gripper_effort` | 推理和回位共用，填 `0` 到 `5000` 的整数，每单位 0.001 N·m。执行配置为 `1000`，不可留空。 |
 | `--robot.home_on_start` | `true` 启动时回位（当前配置），`false` 跳过启动回位。按 R 回位仍使用配置的目标。 |
 | `--robot.home_joint_deg`、`--robot.home_gripper_width_mm` | 回位目标须成对设置。前者按 J1–J6 填六个有限角度，例如 `'[-0.3,0,-0.6,-3.8,12.6,0]'`，单位为度。后者填非负毫米数，当前为 `5`。均须在 SDK 限位内。 |
