@@ -3,6 +3,7 @@
 import json
 import shutil
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from queue import Full, Queue
 from time import perf_counter_ns
@@ -47,6 +48,16 @@ def check_geometry(xyz: np.ndarray, vectors: np.ndarray, state: np.ndarray, num_
         raise ValueError("inconsistent point geometry")
 
 
+@dataclass(frozen=True)
+class RecordingPreview:
+    """A single completed slot. The UI treats the writer's arrays as read-only."""
+
+    row: dict
+    capture: Capture | None
+    xyz: np.ndarray | None = None
+    vectors: np.ndarray | None = None
+
+
 class RawEpisode:
     @classmethod
     def start(
@@ -87,6 +98,9 @@ class RawEpisode:
         save_json(root / "recording.json", self.meta)
         self.rows = []
         self.queue = Queue(maxsize=config["queue_capacity"])
+        self._preview_lock = threading.Lock()
+        self.latest_preview: RecordingPreview | None = None
+        self.invalid_observations = 0
         self.failure = None
         self.closed = False
         self.journal = (root / "journal.jsonl").open("x", buffering=1)
@@ -97,6 +111,16 @@ class RawEpisode:
     def _journal(self, row: dict) -> None:
         with self.journal_lock:
             self.journal.write(json.dumps(row, allow_nan=False) + "\n")
+
+    def _publish(self, preview: RecordingPreview) -> None:
+        # Missing/overflow slots can arrive on the capture thread before an
+        # older write completes. Never rewind the preview or queue images for Tk.
+        with self._preview_lock:
+            if not preview.row["observation_valid"]:
+                self.invalid_observations += 1
+            last = self.latest_preview
+            if last is None or preview.row["frame_index"] > last.row["frame_index"]:
+                self.latest_preview = preview
 
     def submit(self, planned_ns: int, capture: Capture | None, feedback: list[Cycle]) -> None:
         if self.closed or self.failure:
@@ -118,6 +142,7 @@ class RawEpisode:
         self.rows.append(row)
         if capture is None:
             self._journal(row)
+            self._publish(RecordingPreview(row, None))
             return
         snap = capture.snapshot
         if (
@@ -139,6 +164,7 @@ class RawEpisode:
         except Full:
             row["observation_error"] = "queue_full"
             self._journal(row)
+            self._publish(RecordingPreview(row, capture))
 
     def _store(self, row: dict, capture: Capture, feedback: list[Cycle]) -> None:
         start = perf_counter_ns()
@@ -160,6 +186,7 @@ class RawEpisode:
             check_geometry(xyz, vectors, state, self.workspace.geometry.num_points)
         except ValueError as exc:
             row["observation_error"] = str(exc)
+            self._publish(RecordingPreview(row, capture))
             return
         for folder, points in (("point_cloud", xyz), ("vector_distance", vectors)):
             with (self.root / folder / f"{name}.npy").open("xb") as f:
@@ -170,6 +197,7 @@ class RawEpisode:
             pointcloud_valid=True,
             write_ms=(perf_counter_ns() - start) / 1e6,
         )
+        self._publish(RecordingPreview(row, capture, xyz, vectors))
 
     def _worker(self) -> None:
         while True:

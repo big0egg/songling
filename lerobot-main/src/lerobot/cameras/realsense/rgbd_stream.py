@@ -1,7 +1,9 @@
 """Native, unaligned RGB8/Z16 framesets with a measured host-to-monotonic offset."""
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -30,17 +32,28 @@ class Capture:
     metadata: dict
 
 
-def frameset(frames, clock: HostClock, received: HostClock) -> Capture:
+class FrameSyncError(ValueError):
+    """An RGB-D pair is missing or its timestamps cannot be used for synchronization."""
+
+
+def frameset(frames: Any, clock: HostClock, received: HostClock, *, check_rgb_age: bool = False) -> Capture:
     color, depth = frames.get_color_frame(), frames.get_depth_frame()
     if not color or not depth:
-        raise ValueError("missing RGB-D pair")
+        raise FrameSyncError("missing RGB-D pair")
     domain = str(color.get_frame_timestamp_domain()).split(".")[-1]
     if domain != "global_time" or depth.get_frame_timestamp_domain() != color.get_frame_timestamp_domain():
-        raise ValueError("D435i needs matching global_time timestamps")
+        raise FrameSyncError("D435i needs matching global_time timestamps")
     rgb_ns, depth_ns = (round(f.get_timestamp() * 1e6) for f in (color, depth))
     skew = received.offset - clock.offset
-    if abs(skew) > 2_000_000 or not -10_000_000 <= received.wall_ns - depth_ns <= 200_000_000:
-        raise ValueError("clock step or stale frameset")
+    depth_age = received.wall_ns - depth_ns
+    rgb_age = received.wall_ns - rgb_ns
+    ages = (depth_age, rgb_age) if check_rgb_age else (depth_age,)
+    if abs(skew) > 2_000_000 or any(not -10_000_000 <= age <= 200_000_000 for age in ages):
+        reason = "clock step" if abs(skew) > 2_000_000 else "RGB-D timestamp out of range"
+        raise FrameSyncError(
+            f"{reason}: depth_age_ms={depth_age / 1e6:.3f}, rgb_age_ms={rgb_age / 1e6:.3f}, "
+            f"clock_drift_ms={skew / 1e6:.3f} (age -10..200 ms, clock drift +/-2 ms)"
+        )
     rgb, z16 = (np.array(f.get_data(), copy=True) for f in (color, depth))
     if (
         rgb.dtype != np.uint8
@@ -60,6 +73,48 @@ def frameset(frames, clock: HostClock, received: HostClock) -> Capture:
         "clock_drift_ns": skew,
     }
     return Capture(RGBDSnapshot(rgb_ns + clock.offset, depth_ns + clock.offset, rgb, z16), metadata)
+
+
+def wait_for_fresh_rgbd(
+    pipe: Any, *, recovery: bool = False, on_wait: Callable[[], None] | None = None
+) -> tuple[HostClock, int, Capture]:
+    """Wait for advancing 30 Hz pairs before sampling. Never resync an active recording."""
+    # Let global_time settle for two seconds on startup, then check one full second.
+    # A running preview only needs a short streak after a transient timing failure.
+    skip, required, timeout_s = (0, 3, 3) if recovery else (60, 30, 10)
+    clock = HostClock.now()
+    deadline = clock.mono_ns + timeout_s * 1_000_000_000
+    count = streak = 0
+    previous = None
+    reason = "waiting for D435i timestamps to settle"
+    keys = ("color_frame", "depth_frame", "color_source_ns", "depth_source_ns")
+    while True:
+        if on_wait is not None:
+            on_wait()
+        frames = pipe.wait_for_frames(1000)
+        received = HostClock.now()
+        count += 1
+        if received.mono_ns >= deadline:
+            phase = "preview recovery" if recovery else "warmup"
+            raise TimeoutError(f"D435i {phase} timed out after {count} pairs: {reason}")
+        if count <= skip:
+            clock = received
+            continue
+        try:
+            capture = frameset(frames, clock, received, check_rgb_age=True)
+            meta = capture.metadata
+            if previous is not None and any(meta[k] <= previous[k] for k in keys):
+                raise FrameSyncError("repeated or regressing RGB-D pair")
+        except FrameSyncError as exc:
+            reason = str(exc)
+            streak = 0
+            previous = None
+            clock = received
+            continue
+        previous = meta
+        streak += 1
+        if streak == required:
+            return received, count, capture
 
 
 class Sampler:

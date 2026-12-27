@@ -8,12 +8,8 @@ from collections.abc import Callable
 import cv2
 import numpy as np
 
-INK = (218, 230, 241)
-GREEN = (64, 232, 155)
-RED = (255, 96, 90)
-BLUE = (66, 157, 255)
-YELLOW = (255, 206, 73)
-W, H = 480, 360
+from lerobot.processor.piper_geometry.preview import BLUE, GREEN, INK, RED, YELLOW, H, W, cloud_panel, label
+
 KEY_COMMANDS = {"space": "/start", "r": "/reset", "q": "/stop", "escape": "/stop", "h": "/help"}
 LIVE_KEYS = KEY_COMMANDS | {"space": "/space", "p": "/toggle", "s": "/success", "f": "/failure"}
 LIVE_STATES = {
@@ -37,44 +33,6 @@ LIVE_STATES = {
 }
 
 
-def label(image, text, x, y, color=INK, scale=0.49):
-    cv2.putText(image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
-
-
-def _cloud(xyz, colors, center, current, past, future, yaw, status, vectors):
-    panel = np.full((H, W, 3), (12, 23, 34), dtype=np.uint8)
-    c, s = np.cos(yaw), np.sin(yaw)
-    projection = np.array([[c, -s, 0], [s * 0.58, c * 0.58, -0.815]])
-
-    def project(p):
-        return np.rint((np.asarray(p) - center) @ projection.T * 470 + [W / 2, H / 2]).astype(np.int32)
-
-    for delta in np.arange(-0.3, 0.31, 0.1):
-        for ax in (0, 1):
-            grid = np.array([[-0.3, delta, -0.16], [0.3, delta, -0.16]])
-            grid[:, :2] = grid[:, [ax, 1 - ax]]
-            cv2.polylines(panel, [project(center + grid)], False, (33, 51, 65))
-    pts = project(xyz)
-    src = tuple(project(current))
-    if vectors:
-        for pt in pts[::48]:
-            cv2.arrowedLine(panel, src, tuple(pt), (54, 84, 106), 1, cv2.LINE_AA, tipLength=0.05)
-    x, y = pts.T
-    mask = (x > 0) & (y > 0) & (x < W - 1) & (y < H - 1)
-    for dx, dy in ((0, 0), (0, 1), (1, 0), (-1, 0), (0, -1)):
-        panel[y[mask] + dy, x[mask] + dx] = colors[mask]
-    if len(past) > 1:
-        cv2.polylines(panel, [project(past)], False, YELLOW, 2, cv2.LINE_AA)
-    if future is not None and status != "priming":
-        path = project(np.vstack([current, future]))
-        color = RED if status in ("expired", "ik_failed") else BLUE
-        cv2.polylines(panel, [path], False, color, 2, cv2.LINE_AA)
-        for pt in path[1:]:
-            cv2.circle(panel, tuple(pt), 4, color, -1, cv2.LINE_AA)
-    cv2.circle(panel, src, 6, GREEN, -1, cv2.LINE_AA)
-    return panel
-
-
 def render(sample, tcp, history, center, yaw, hz, scale, gpu, execution=False, *, locked=False):
     rgb = sample.capture.snapshot.rgb
     depth = sample.capture.snapshot.depth
@@ -87,7 +45,7 @@ def render(sample, tcp, history, center, yaw, hz, scale, gpu, execution=False, *
     m = sample.metrics
     for i, values in enumerate((sample.xyz[:, 2] * 620 + 24, sample.vectors[:, 3] * 330)):
         colors = cv2.applyColorMap(np.clip(values, 0, 255).astype(np.uint8), cv2.COLORMAP_VIRIDIS)[:, 0, ::-1]
-        frame[H : 2 * H, i * W : (i + 1) * W] = _cloud(
+        frame[H : 2 * H, i * W : (i + 1) * W] = cloud_panel(
             sample.xyz, colors, center, sample.state[12:15], history, tcp, yaw, m.get("status"), i == 1
         )
     for x, y, title in (

@@ -22,41 +22,10 @@ if TYPE_CHECKING:
 
 def _warmup_rgbd(pipe: Any) -> tuple["HostClock", int]:
     """Require a sustained stream of fresh, advancing RGB-D pairs before opening CAN."""
-    from lerobot.cameras.realsense.rgbd_stream import HostClock, frameset
+    from lerobot.cameras.realsense.rgbd_stream import wait_for_fresh_rgbd
 
-    clock = HostClock.now()
-    deadline = clock.mono_ns + 10_000_000_000
-    count = streak = 0
-    previous = None
-    reason = "waiting for D435i timestamps to settle"
-    while True:
-        frames = pipe.wait_for_frames(1000)
-        received = HostClock.now()
-        count += 1
-        if received.mono_ns >= deadline:
-            raise TimeoutError(f"D435i warmup timed out after {count} pairs: {reason}")
-        # Global time fluctuates during startup. Discard two seconds at the
-        # configured 30 Hz, then validate a full second using the live checks.
-        if count <= 60:
-            clock = received
-            continue
-        try:
-            meta = frameset(frames, clock, received).metadata
-            if not -10_000_000 <= received.wall_ns - meta["color_source_ns"] <= 200_000_000:
-                raise ValueError("stale RGB frame")
-            keys = ("color_frame", "depth_frame", "color_source_ns", "depth_source_ns")
-            if previous is not None and any(meta[k] <= previous[k] for k in keys):
-                raise ValueError("repeated or regressing RGB-D pair")
-        except ValueError as exc:
-            reason = str(exc)
-            streak = 0
-            previous = None
-            clock = received
-            continue
-        previous = meta
-        streak += 1
-        if streak == 30:
-            return received, count
+    clock, count, _ = wait_for_fresh_rgbd(pipe)
+    return clock, count
 
 
 @RobotConfig.register_subclass("piper_observer")

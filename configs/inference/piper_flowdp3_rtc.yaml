@@ -15,7 +15,7 @@ strategy:
   cuda_graphs: false
 inference:
   type: rtc
-  queue_threshold: 4  # 16 predicted steps, normally replan every 12 at 10 Hz.
+  queue_threshold: 8  # 16 predicted steps, normally replan every 8 at 10 Hz.
   action_starvation_grace_s: 0.0
   rtc:
     enabled: true

@@ -32,7 +32,7 @@ from lerobot.policies.rtc import RTCProcessor
 from lerobot.rollout.strategies.piper_metrics import METRICS, summarize
 
 PERIOD = 100_000_000
-REPLAN_STEPS = 12
+REPLAN_STEPS = 8
 PREFIX_STEPS = 4
 
 
@@ -250,10 +250,12 @@ def test_slot_alignment_and_prefix_across_delays(delay, joint_mode):
             assert step.action[6] == 2 * (100 + i) + 1
             if i == REPLAN_STEPS:
                 assert started.wait(5)
-        # Reserve the four remaining actions before consuming slot 12.
-        expected = torch.arange(112, 116, dtype=torch.float32)[:, None].repeat(1, 7)
+        # Guide from the first four queued actions before consuming the replan slot.
+        start = 100 + REPLAN_STEPS
+        indices = torch.arange(start, start + PREFIX_STEPS, dtype=torch.float32)
+        expected = indices[:, None].repeat(1, 7)
         if joint_mode == "relative":
-            # q(0) = 2, q(12) = 26, action std = 2. Preserve the absolute gripper.
+            # Each slot advances q by 2 with action std 2. Preserve the absolute gripper.
             expected[:, :6] -= REPLAN_STEPS
         torch.testing.assert_close(draws[1][1], expected)
         now[0] += 50_000_000

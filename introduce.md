@@ -76,6 +76,9 @@ python -m lerobot.scripts.piper_record --live --task_id 0
 
 **空格开始 → 完成示教 → 空格停止 → S 标记成功。** 重复这一流程可连续录制多条。
 
+- 启动后先等约 3–4 秒，看到「Space 开始录制」再按空格。预热期间按空格不会排队。预览遇到时间戳异常会清空画面，连续 3 对帧通过检查后恢复。若持续异常，请保留终端中的 `depth_age_ms`、`rgb_age_ms` 和 `clock_drift_ms`。正式录制期间时间校验失败会中止本条录制。
+- 界面固定为四画面。上排是 RGB 和深度，按空格开始录制后，下排显示同一帧的 FPS 采样点云和矢量距离。左下按高度着色，右下按到夹爪中心的距离着色，近红远蓝。绿点标记参考点，箭头只抽样绘制。按 **← / →** 同时旋转两张点云。
+- 先看方块和盒子是否在左下图中保留，再看夹爪接近方块时右下图对应区域是否变红。观测无效时下排清空并提示原因。状态栏的「无效观测」只统计观测问题，主臂动作是否缺失还需看录制结束后的报告。
 - 停止后按 **F** 填写失败原因，按 **R** 保留本条并立即重录。
 - 录制时按 **P** 只暂停预览，数据继续写入。**Q** 退出，未确认片段记为中断。
 - 每条轨迹保存到 `data/runs/task_000_pick_place/episode_XXXXXX/`，按任务递增编号。其他任务见 [任务表](configs/tasks.yaml)。
@@ -313,7 +316,7 @@ sudo ip link set dev can0 type can bitrate 1000000 listen-only off &&
 
 [Guided RTC 预览](configs/inference/piper_flowdp3_rtc.yaml) 读取相机和 P02 反馈，不使能、不回位、不发送动作。
 
-预览和真机默认采用 **16/12/4**。每次预测 16 步，队列剩 4 步时请求新预测，用旧队列的这 4 步引导新动作块。控制频率为 10 Hz，通常每 12 步（1.2 秒）重规划一次。推理延迟增大时，RTC 可能提前请求，实际执行步数会随时序变化。
+预览和真机默认采用 **16/8/4**。每次预测 16 步，队列剩 8 步时用新观测请求下一次预测，取剩余动作的前 4 步引导新动作块。控制频率为 10 Hz，通常每 8 步（0.8 秒）重规划一次。推理期间继续执行旧队列，新动作块接管时跳过已过期的步。实际执行步数会随推理延迟变化。
 
 ```bash
 lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
@@ -341,7 +344,7 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
 | `--strategy.warmup` | 正整数，正式预测前的预热次数，默认 `5`。 |
 | `--strategy.visualize`、`--strategy.gpu_geometry`、`--strategy.use_cudnn` | 各填 `true` 或 `false`，依次控制四画面窗口、GPU 几何处理和 cuDNN。配置依次为 `true`、`true`、`false`。按本文窗口按键操作时保留可视化。 |
 | `--strategy.cuda_graphs` | 同步预测配置为 `true`，可设为 `false`。Guided RTC 必须为 `false`。 |
-| `--inference.queue_threshold`、`--inference.rtc.execution_horizon` | RTC 队列阈值和引导前缀长度，默认均为 `4` 步。均为正整数，须满足 `1 ≤ 前缀步数 ≤ 队列阈值 < 16`。 |
+| `--inference.queue_threshold`、`--inference.rtc.execution_horizon` | RTC 队列阈值默认 `8` 步，引导前缀长度默认 `4` 步。均为正整数，须满足 `1 ≤ 前缀步数 ≤ 队列阈值 < 16`。 |
 | `--inference.rtc.prefix_attention_schedule` | 控制前缀过渡区间的引导权重。`ZEROS` 在该区间取零，`ONES` 取一，`LINEAR` 线性衰减，`EXP` 指数衰减。配置为 `EXP`。 |
 | `--inference.rtc.max_guidance_weight` | 引导权重上限，填有限正数，配置为 `10.0`。 |
 

@@ -173,11 +173,17 @@ def test_nominal_fingertip_recording_and_export(tmp_path, monkeypatch):
         patch.object(piper_record, "_link"),
         patch("tkinter.Tk"),
         patch("calibration.d435i.camera") as camera,
-        patch.object(piper_record, "Display"),
+        patch.object(piper_record, "Display") as display,
+        patch.object(
+            piper_record, "wait_for_fresh_rgbd", return_value=(None, 90, None)
+        ) as warmup,
         patch.object(piper_record, "run") as loop,
     ):
         camera.return_value.__enter__.return_value = (pipe, ws.camera)
         piper_record.main()
+        warmup.assert_called_once_with(
+            pipe, on_wait=display.return_value.process_wait_events
+        )
         _, _, chosen_ws, config, base, selected, _ = loop.call_args.args
         assert chosen_ws.profile == profile and selected == task
         assert base == Path("data/runs") and config == settings
@@ -332,6 +338,7 @@ def test_queue_full_journal_and_missing_slots(tmp_path):
         assert started.wait(2)
         episode.submit(START + PERIOD, capture(1), [])
         episode.submit(START + 2 * PERIOD, capture(2), [])
+        assert episode.latest_preview.row["observation_error"] == "queue_full"
         episode.submit(START + 3 * PERIOD, None, [])
     finally:
         release.set()
@@ -339,10 +346,102 @@ def test_queue_full_journal_and_missing_slots(tmp_path):
     assert [r["observation_error"] for r in episode.rows] == [
         "feedback_unbracketed"
     ] * 2 + ["queue_full", "missing_frameset"]
+    # The older writer finishes after the missing slot. It must not rewind the display.
+    assert episode.latest_preview.row["frame_index"] == 3
+    assert episode.latest_preview.capture is None
+    assert episode.latest_preview.xyz is None
+    assert episode.invalid_observations == 4
     assert not (root / "metadata.json").exists()
     assert json.loads((root / "aborted.json").read_text())["slots"] == 4
     for line in (root / "journal.jsonl").read_text().splitlines():
         assert "frame_index" in json.loads(line)
+
+
+@pytest.mark.parametrize("count", [512, 2048])
+def test_preview_uses_saved_slot_and_clears_invalid_cloud(tmp_path, count):
+    source = tmp_path / "source.log"
+    source.write_text("".join(fake_log(2)))
+    _, events = read_log(source)
+    ws = fixture_workspace(count)
+    renderer = piper_record.RecordingRenderer(ws)
+    root = tmp_path / "preview"
+    episode = RawEpisode(root, ws, CONFIG, 0, TASK)
+    first, live = capture(0), capture(1)
+    live.snapshot.rgb.fill(0)
+    live.snapshot.depth.fill(0)
+    try:
+        assert episode.latest_preview is None
+        idle = renderer.render(live, None, 0)
+        episode.submit(START, first, [e for e in events if not e.target])
+        episode.queue.join()
+        preview = episode.latest_preview
+        assert preview.capture is first and preview.row["frame_index"] == 0
+        assert preview.xyz.shape == (count, 3) and preview.vectors.shape == (count, 4)
+        frame = renderer.render(live, preview, 0)
+        rotated = renderer.render(live, preview, 0.8)
+        top = renderer.HEADER + piper_record.H
+        assert frame.shape == idle.shape == (2 * top, 2 * piper_record.W, 3)
+        # The latest camera exposure is black. Both upper panels must use the stored one.
+        for x in (0, piper_record.W):
+            assert frame[renderer.HEADER : top, x : x + piper_record.W].any()
+            assert not np.array_equal(
+                frame[top:, x : x + piper_record.W],
+                rotated[top:, x : x + piper_record.W],
+            )
+        np.testing.assert_array_equal(frame[:top], rotated[:top])
+        np.testing.assert_array_equal(
+            preview.xyz, np.load(root / "point_cloud/000000.npy")
+        )
+        np.testing.assert_array_equal(
+            preview.vectors, np.load(root / "vector_distance/000000.npy")
+        )
+
+        episode.submit(START + PERIOD, live, [])
+        episode.queue.join()
+        invalid = episode.latest_preview
+        assert invalid.row["observation_error"] == "feedback_unbracketed"
+        assert invalid.xyz is None and invalid.vectors is None
+        assert episode.invalid_observations == 1
+        failed = renderer.render(first, invalid, 0)
+        assert not failed[renderer.HEADER : top].any()
+        assert not np.any(np.all(failed[top:] == piper_record.GREEN, axis=2))
+        episode.submit(START + 2 * PERIOD, None, [])
+        missing = renderer.render(first, episode.latest_preview, 0)
+        assert not np.any(np.all(missing[top:] == piper_record.GREEN, axis=2))
+        np.testing.assert_array_equal(
+            missing[renderer.HEADER : top], renderer.base[renderer.HEADER : top]
+        )
+    finally:
+        episode.close()
+
+
+def test_preview_pause_rotate_and_resume_without_hardware():
+    ws = fixture_workspace()
+    window = Mock()
+    cap = capture(0)
+    episode = Mock(latest_preview=None, invalid_observations=0)
+    with patch("tkinter.Label"), patch("PIL.ImageTk.PhotoImage") as photo:
+        view = piper_record.Display(window, ws)
+        view.poll(cap, "idle")
+        assert photo.call_count == 1
+        view.command("p")
+        episode.latest_preview = piper_record.RecordingPreview(
+            {"frame_index": 1, "observation_error": "missing_frameset"}, None
+        )
+        view.poll(cap, "recording", episode)
+        assert photo.call_count == 1
+        view.command("p")
+        view.poll(cap, "recording", episode)
+        assert view.shown is episode.latest_preview and photo.call_count == 2
+        yaw = view.yaw
+        view.command("s")
+        view.command("left")
+        assert view.yaw < yaw and view.poll(cap, "review", episode) == "s"
+        assert photo.call_count == 3
+        view.command("right")
+        assert view.yaw == pytest.approx(yaw)
+        view.poll(cap, "idle")
+        assert view.shown is None
 
 
 def test_write_failure_has_no_commit_marker(tmp_path):
@@ -409,11 +508,86 @@ def test_capture_clock_checks():
     cap = frameset(frames, clock, received)
     assert cap.snapshot.depth_ns == START // 2
     assert cap.metadata["depth_source_ns"] == START
-    with pytest.raises(ValueError, match="clock step"):
+    with pytest.raises(ValueError, match=r"clock step.*clock_drift_ms=500.000"):
         frameset(frames, clock, HostClock(START, START))
     frames.get_depth_frame().get_frame_timestamp_domain.return_value = "hardware_clock"
     with pytest.raises(ValueError, match="global_time"):
         frameset(frames, clock, received)
+
+
+@pytest.mark.parametrize("age_ms", [-11, 201])
+def test_preview_recovers_only_after_three_fresh_pairs(age_ms, capsys):
+    pipe, view = Mock(), Mock()
+    frames = [fake_frameset(i) for i in (0, 1, 2, 3, 4, 5)]
+    frames[0].get_depth_frame().get_timestamp.return_value -= age_ms
+    # A future RGB timestamp breaks the streak even with a valid depth frame.
+    frames[2].get_color_frame().get_timestamp.return_value += 50
+    pipe.wait_for_frames.side_effect = frames
+    clocks = [
+        HostClock(t, t) for t in (START + i * PERIOD for i in (0, 0, 0, 1, 2, 3, 4, 5))
+    ]
+    with patch.object(HostClock, "now", side_effect=clocks):
+        cap = piper_record._preview_frame(pipe, view)
+    assert cap.snapshot.depth_ns == START + 5 * PERIOD
+    assert view.process_wait_events.call_count == 5
+    view.waiting.assert_called_once()
+    output = capsys.readouterr().out
+    assert f"depth_age_ms={age_ms:.3f}" in output and "clock_drift_ms=0.000" in output
+
+
+def test_preview_persistent_stale_frame_times_out_without_recording(tmp_path):
+    pipe, view = Mock(), Mock()
+    pipe.wait_for_frames.return_value = fake_frameset(0)
+    times = (START + x * PERIOD for x in (4, 4, 4, 14, 24, 34))
+    with (
+        patch.object(HostClock, "now", side_effect=[HostClock(t, t) for t in times]),
+        patch.object(piper_record, "PassiveLog") as bus,
+        pytest.raises(
+            TimeoutError, match=r"preview recovery.*depth_age_ms=.*clock_drift_ms="
+        ),
+    ):
+        run(pipe, view, fixture_workspace(), CONFIG, tmp_path, TASK, None)
+    bus.assert_not_called()
+    view.poll.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+def test_preview_wait_ignores_start_and_keeps_quit_responsive():
+    with patch("tkinter.Label"), patch("PIL.ImageTk.PhotoImage"):
+        view = piper_record.Display(Mock(), fixture_workspace())
+        view.command("space")
+        view.waiting("预热")
+        assert view.key is None
+        view.command("q")
+        with pytest.raises(piper_record._PreviewClosedError):
+            view.process_wait_events()
+
+
+def test_recording_still_rejects_stale_frame_without_preview_retry(tmp_path):
+    pipe, view = Mock(), Mock()
+    pipe.wait_for_frames.side_effect = [fake_frameset(0), fake_frameset(0)]
+    view.poll.return_value = "space"
+    clock = HostClock(START, START)
+    late = HostClock(START + 201_000_000, START + 201_000_000)
+    with (
+        patch.object(HostClock, "now", side_effect=[clock, clock, clock, late]),
+        patch.object(piper_record, "PassiveLog"),
+        patch.object(piper_record, "wait_for_fresh_rgbd") as recover,
+        pytest.raises(piper_record.FrameSyncError, match="depth_age_ms=201.000"),
+    ):
+        run(
+            pipe,
+            view,
+            fixture_workspace(),
+            CONFIG | {"interface": "can0"},
+            tmp_path,
+            TASK,
+            None,
+        )
+    recover.assert_not_called()
+    root = tmp_path / "task_007_synthetic/episode_000001"
+    assert (root / "aborted.json").exists()
+    assert not (root / "metadata.json").exists()
 
 
 def test_operator_loop_no_hardware(tmp_path):
