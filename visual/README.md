@@ -14,6 +14,23 @@ python -m visual
 - 默认索引 `data/runs/` 和 `data/inference/` 下的 `task_*/episode_*/` 及早期 `episode_*/`。可用 `--runs-root`、`--inference-root` 指定其他根目录。未完成的推理、嵌套探针和仅含诊断日志的目录不进入列表。
 - 本机可直接打开[第 3 轮推理回放](outputs/inference_pick_place_000003.html)和[原有 30 秒录制回放](outputs/replay.html)。后者保留了旧版界面。数据和生成的 HTML 均由 Git 忽略。
 
+## 对比 4、6、8 mm 体素过滤
+
+在项目根目录用 `lerobot-cuda` 环境运行 [visual.voxel](voxel.py)。模块读取一帧原始 RGB 和 Z16，离线重建点云，生成可直接打开的单文件页面。无需启动回放服务。当前电脑可直接打开[第 23 轮推理第 2 号帧的对比页](outputs/voxel-4-6-8mm-023-002.html)。
+
+```bash
+python -m visual.voxel --inference data/inference/task_000_pick_place/episode_000023 \
+    --frame 2 --blue --roi 右侧圆环 471 302 561 392 --roi 四件全景 263 205 564 386 --open
+
+python -m visual.voxel --recording data/runs/task_000_pick_place/episode_000100 \
+    --frame 2 --open
+```
+
+- 在左上方 RGB 图拖动框选零件，三列同步放大。左下方是工作区裁剪后的点。每列上方的青色点显示体素过滤结果，下方的黄色点显示全局最远点采样（FPS）结果。勾选 **叠加实拍** 检查孔洞和边缘。
+- 各列标题中的全局点数统计整个工作区。图内点数只统计投到 RGB 选区的点。**只看蓝色区域** 按投影位置的颜色估算蓝色零件点数，遮挡和阴影会影响结果。检查其他颜色的物体时关闭该选项。框选及颜色筛选都在采样之后执行。
+- 三组共用原始深度、归档对应的标定和裁剪范围，按项目 CPU 算法在每格保留第一个实测点，再对整个工作区采样 2,048 点。候选点不足时该列提示缺少候选点。即使来源为旧版 512 点录制，本页也统一按 2,048 点重算。不会更改录制、训练、推理配置或原始数据。
+- `--frame` 为从零开始的原始帧号。`--roi 名称 X0 Y0 X1 Y1` 可重复指定，坐标使用 RGB 原图像素，以左上角为原点，不含右下边界。省略时显示全图。`--blue` 默认勾选蓝色筛选。推理可用 `--workspace` 指定匹配的标定。默认在 `visual/outputs/` 新建文件，可用 `--output` 指定尚不存在的 `.html` 路径。
+
 ## 查看指定片段
 
 ```bash

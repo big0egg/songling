@@ -250,7 +250,8 @@ class ArchiveFollower(FixtureFollower):
 def stable_feedback(robot, target, label):
     """Verify fresh P02 position feedback before and after the single return command."""
     goal = np.rad2deg([target[k] for k in KEYS[:6]])
-    if isinstance(robot, ArchiveFollower):
+    archived = isinstance(robot, ArchiveFollower)
+    if archived:
         robot.bus.state = [*np.deg2rad(goal), *([0.0] * 17)]
     deadline = time.monotonic() + 5
     good_since = None
@@ -258,7 +259,8 @@ def stable_feedback(robot, target, label):
         while time.monotonic() < deadline:
             robot._check()
             status, enabled = robot.bus.status()
-            actual = robot.bus.snapshot()[-1]
+            samples = robot.bus.snapshot()
+            actual = samples[-1]
             if actual.reason or not enabled or status[0] != 1 or status[2] != 1:
                 raise RuntimeError("lost P02 control or feedback during settling")
             q = np.rad2deg(actual.q)
@@ -274,11 +276,16 @@ def stable_feedback(robot, target, label):
             if (
                 status[4] == 0  # Controller reports that the target has been reached.
                 and event["max_error_deg"] <= 1
-                and (actual.dq is None or np.max(np.abs(actual.dq)) <= 0.03)
             ):
                 if good_since is None:
                     good_since = actual.ns
-                if actual.ns - good_since >= 200_000_000:
+                # The archive bus only has one synthetic pose. Live feedback must
+                # meet the same speed and joint-span checks as a normal return.
+                if actual.ns - good_since >= 200_000_000 and (
+                    archived
+                    or PiperFollower.stationary_window(samples, good_since)[0]
+                    is not None
+                ):
                     print(event, flush=True)
                     return
             else:

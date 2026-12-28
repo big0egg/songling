@@ -417,6 +417,8 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_execute.yaml \
 - **P 或窗口失焦** 请求暂停。确认已暂停后，按 P 继续，或按 R 放弃本轮并回位。切回窗口不会自动继续。**P 不能代替急停。**
 - **Q / Esc** 退出。若显示“动作锁定”，停止尝试恢复或回位，按现场规程接管。退出程序和关闭 CAN 都不会自动让机械臂失能。
 
+正常结束、暂停、回位和关节标定共用[关节停稳阈值](lerobot-main/src/lerobot/robots/piper/follower.py)。连续 200 ms 内，每个关节的电机反馈速度绝对值须 ≤ 0.1 rad/s，角度最大值与最小值之差须 ≤ 0.2°。这些阈值只用于判断停稳，目标跟踪、回位到位和校零精度仍分别检查。若已使能时出现异常位移，请停止真机操作并排查原因。
+
 回位和锁定日志保存在 `data/inference/execution_*/motion.jsonl`，可按 `last_episode` 查找最近一轮，核对关节和夹爪的发送与确认时间、状态反馈和锁定原因。已标记的实验结果保持不变。
 
 <a id="playback"></a>

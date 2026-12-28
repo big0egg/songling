@@ -126,8 +126,8 @@ def check_live_start(output: Path = Path("data/inference/probes/start")) -> dict
     if (
         samples[-1].ns - samples[0].ns < 200_000_000
         or max(np.diff([s.ns for s in samples]), default=0) > 50_000_000
-        or speed > 0.03
-        or np.max(span) > 0.1
+        or speed > PiperFollower.STILL_SPEED_RAD_S
+        or PiperFollower.exceeds_still_span(float(np.max(span)))
     ):
         reasons.append("standstill not confirmed")
     if any(d[0] not in (0, 1) or d[1] or d[3] or d[4] or any(d[6:]) for _, d in status):
@@ -241,7 +241,7 @@ class ProbeFollower(FixtureFollower):
             or not math.isfinite(actual.width)
             or actual.dq is None
             or not np.isfinite(actual.dq).all()
-            or np.max(np.abs(actual.dq)) > 0.03
+            or np.max(np.abs(actual.dq)) > self.STILL_SPEED_RAD_S
         ):
             raise RuntimeError("stationary six-axis feedback required")
         if (

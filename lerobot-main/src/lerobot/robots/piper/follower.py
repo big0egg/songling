@@ -25,7 +25,6 @@ _JOINT_IDS = (0x155, 0x156, 0x157)
 _ENCODER_LOCK = threading.Lock()
 _HOME_TOLERANCE = math.radians(1.0)
 _HOME_WIDTH_TOLERANCE = 0.001
-_STILL_SPEED = 0.03
 _TRACKING_TOLERANCE = math.radians(0.1)
 _STABLE_NS = 200_000_000
 _REVIEW_TIMEOUT_NS = 5_000_000_000
@@ -137,6 +136,10 @@ class PiperFollower(PiperObserver):
     log_prefix = "execution"
     config_class = PiperFollowerConfig
     config: PiperFollowerConfig
+
+    # Feedback limits for standstill only, independent of target tracking and zero calibration.
+    STILL_SPEED_RAD_S = 0.1
+    STILL_JOINT_SPAN_DEG = 0.2
 
     def __init__(self, config: PiperFollowerConfig):
         super().__init__(config)
@@ -426,9 +429,14 @@ class PiperFollower(PiperObserver):
         self._review_wait_ns = None
         return None
 
-    @staticmethod
+    @classmethod
+    def exceeds_still_span(cls, span_deg: float) -> bool:
+        # Subtracting two nonzero angles can put an exact 0.2 deg span just above the limit.
+        return span_deg > cls.STILL_JOINT_SPAN_DEG + 1e-12
+
+    @classmethod
     def stationary_window(
-        samples: list[Cycle], since_ns: int = 0, *, check_width: bool = False
+        cls, samples: list[Cycle], since_ns: int = 0, *, check_width: bool = False
     ) -> tuple[np.ndarray | None, str]:
         """Inspect the newest contiguous 200 ms, entirely after this request."""
         recent: list[Cycle] = []
@@ -454,10 +462,14 @@ class PiperFollower(PiperObserver):
             return None, "nonfinite feedback"
         peak = speeds.max(axis=0)
         span = np.ptp(angles, axis=0)
-        if peak.max() > _STILL_SPEED:
-            return None, f"J{peak.argmax() + 1} speed {peak.max():.3f} rad/s exceeds 0.030"
-        if span.max() > math.degrees(_TRACKING_TOLERANCE):
-            return None, f"J{span.argmax() + 1} span {span.max():.3f} deg exceeds 0.100"
+        if peak.max() > cls.STILL_SPEED_RAD_S:
+            return None, (
+                f"J{peak.argmax() + 1} speed {peak.max():.3f} rad/s exceeds {cls.STILL_SPEED_RAD_S:.3f}"
+            )
+        if cls.exceeds_still_span(float(span.max())):
+            return None, (
+                f"J{span.argmax() + 1} span {span.max():.3f} deg exceeds {cls.STILL_JOINT_SPAN_DEG:.3f}"
+            )
         if check_width:
             widths = np.array([s.width for s in recent])
             if not np.isfinite(widths).all() or np.ptp(widths) > 0.0005:
@@ -497,7 +509,7 @@ class PiperFollower(PiperObserver):
             pose, reason = self.stationary_window(samples)
             if pose is None:
                 return HomeReadiness(settling=reason)
-        elif np.max(np.abs(actual.dq)) > _STILL_SPEED:
+        elif np.max(np.abs(actual.dq)) > self.STILL_SPEED_RAD_S:
             axis = int(np.argmax(np.abs(actual.dq)))
             return HomeReadiness(settling=f"J{axis + 1} speed {abs(actual.dq[axis]):.3f} rad/s")
         return HomeReadiness()
@@ -585,25 +597,30 @@ class PiperFollower(PiperObserver):
                     or not np.isfinite(actual.dq).all()
                     or not np.isfinite(actual.q).all()
                     or not math.isfinite(actual.width)
-                    or np.max(np.abs(actual.dq)) > _STILL_SPEED
+                    or np.max(np.abs(actual.dq)) > self.STILL_SPEED_RAD_S
                     or (angles is not None and np.max(np.abs(actual.q - angles)) > _HOME_TOLERANCE)
                     or (width is not None and abs(actual.width - width) > _HOME_WIDTH_TOLERANCE)
                 ):
                     first = None
                 elif (
-                    first is None
-                    or actual.ns - last > 50_000_000
-                    or np.max(np.abs(actual.q - first.q)) > math.radians(0.1)
-                    or abs(actual.width - first.width) > 0.0005
+                    first is None or actual.ns - last > 50_000_000 or abs(actual.width - first.width) > 0.0005
                 ):
                     first = actual
-                elif actual.ns - first.ns >= _STABLE_NS:
-                    if standby_seen:
-                        self._lock_motion("P02 entered standby during stop")
-                    if arrival_since is not None and actual.ns - arrival_since >= _STABLE_NS:
-                        if time.monotonic_ns() < deadline:
-                            return True
-                        break
+                    low = high = actual.q
+                else:
+                    # Count motion on both sides of the first reading, as in stationary_window.
+                    low = np.minimum(low, actual.q)
+                    high = np.maximum(high, actual.q)
+                    if self.exceeds_still_span(math.degrees(np.max(high - low))):
+                        first = actual
+                        low = high = actual.q
+                    elif actual.ns - first.ns >= _STABLE_NS:
+                        if standby_seen:
+                            self._lock_motion("P02 entered standby during stop")
+                        if arrival_since is not None and actual.ns - arrival_since >= _STABLE_NS:
+                            if time.monotonic_ns() < deadline:
+                                return True
+                            break
                 last = actual.ns
             time.sleep(0.005)
         if standby_seen:

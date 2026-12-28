@@ -413,8 +413,79 @@ def test_probe_and_session_need_a_full_fresh_stationary_window() -> None:
     assert not reason and np.array_equal(pose, np.zeros(6))
     assert stationary_window(samples, stamps[3])[0] is None
     assert "intervals" in stationary_window(samples[:10] + samples[20:], 0)[1]
-    samples[-1].q[3] = np.deg2rad(0.101)
+    samples[-1].q[3] = np.deg2rad(0.201)
     assert "J4 span" in stationary_window(samples, 0)[1]
+
+
+def test_stationary_limits_include_exact_boundaries_and_report_excess():
+    samples = [
+        Cycle(
+            i * 5_000_000,
+            False,
+            np.deg2rad([0, 110, 0, 0, 0, 0]),
+            0.005,
+            dq=np.zeros(6),
+        )
+        for i in range(41)
+    ]
+    samples[10].dq[2] = -0.100
+    samples[20].q[1] = np.deg2rad(110.200)
+    assert PiperFollower.stationary_window(samples)[0] is not None
+    samples[10].dq[2] = -0.101
+    assert (
+        PiperFollower.stationary_window(samples)[1]
+        == "J3 speed 0.101 rad/s exceeds 0.100"
+    )
+    samples[10].dq[2] = -0.037
+    samples[20].q[1] = np.deg2rad(110.201)
+    assert (
+        PiperFollower.stationary_window(samples)[1] == "J2 span 0.201 deg exceeds 0.200"
+    )
+
+
+@pytest.mark.parametrize("phase", ["end", "pause", "home"])
+@pytest.mark.parametrize(
+    "speed, span, passes",
+    [(-0.100, 0.200, True), (0.101, 0.0, False), (0.0, 0.201, False)],
+)
+def test_still_limits_in_motion_wait(monkeypatch, phase, speed, span, passes):
+    robot = robot_at_home()
+    now = 1_000_000_000
+
+    def tick(seconds):
+        nonlocal now
+        now += round(seconds * 1e9)
+
+    def feedback():
+        # Start at the midpoint, then visit both extremes during the same window.
+        j4 = (0, -span / 2, span / 2)[(now // 5_000_000) % 3]
+        return [
+            Cycle(
+                now, False, np.deg2rad([0, 0, 0, j4, 0, 0]), 0.012, dq=np.full(6, speed)
+            )
+        ]
+
+    monkeypatch.setattr(
+        "lerobot.robots.piper.follower.time",
+        SimpleNamespace(monotonic_ns=lambda: now, sleep=tick),
+    )
+    robot.bus.snapshot = feedback
+    if phase == "home":
+        robot._cancel = lambda: (
+            False
+        )  # An active simulated home checks cancellation every poll.
+    options = {
+        "end": {"finishing_trial": lambda: True, "requested_ns": now},
+        "pause": {},
+        "home": {"angles": np.zeros(6), "width": 0.012},
+    }[phase]
+    if passes:
+        assert robot._wait_still(timeout=0.25, **options)
+        assert now >= 1_200_000_000
+    else:
+        with pytest.raises(MotionLockedError, match="unconfirmed"):
+            robot._wait_still(timeout=0.25, **options)
+    assert not robot.bus.packets
 
 
 @pytest.mark.parametrize("case", ["cancel", "timeout", "not_arrived"])
@@ -978,7 +1049,7 @@ def test_arrival_flicker_after_r_needs_fresh_standstill_and_a_new_key(
     for command in ("space", "reset", "resume", "toggle"):
         assert not ctrl.command(command)
     feed(200)
-    feed(5, speed=0.032)
+    feed(5, speed=0.101)
     feed(200)
     ctrl._step(ctrl.phase)
     assert ctrl.phase == Phase.HOME_SETTLING
@@ -1108,7 +1179,7 @@ def test_post_trial_arrival_recheck_returns_to_same_screen(review_feedback, labe
 
 
 @pytest.mark.parametrize(
-    "disturbance", [{"speed": 0.031}, {"j6": 0.11}, {"width": 0.0126}]
+    "disturbance", [{"speed": 0.101}, {"j6": 0.201}, {"width": 0.0126}]
 )
 def test_review_needs_a_fresh_stationary_window_before_r(review_feedback, disturbance):
     ctrl, feed = review_feedback
