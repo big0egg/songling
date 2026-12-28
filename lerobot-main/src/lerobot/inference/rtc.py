@@ -111,6 +111,8 @@ class RTCInferenceEngine(InferenceEngine):
     Notify each capture; pause/resume around intervention and honor dispatch gates.
     """
 
+    validate_policy = staticmethod(validate_local_chunk_policy)
+
     def __init__(
         self,
         policy: PreTrainedPolicy,
@@ -135,7 +137,7 @@ class RTCInferenceEngine(InferenceEngine):
         """Own local asynchronous policy work and configure supported waiting."""
         super().__init__(task=task)
         self._policy = policy
-        self._policy_spec = validate_local_chunk_policy(policy)
+        self._policy_spec = self.validate_policy(policy)
         self._preprocessor = preprocessor
         self._postprocessor = postprocessor
         self._model_action_dim: int | None = None

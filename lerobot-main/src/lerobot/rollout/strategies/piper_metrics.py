@@ -81,7 +81,15 @@ def _save(path: Path, data: dict) -> None:
 
 
 class ShadowLog:
-    def __init__(self, robot, cfg, *, cuda_graphs: bool, compact: bool = False):
+    def __init__(
+        self,
+        robot,
+        cfg,
+        *,
+        cuda_graphs: bool,
+        compact: bool = False,
+        sa_centers: tuple[int, int] | None = None,
+    ):
         self.root = robot.root
         self.started = None
         self.segment = 0
@@ -116,6 +124,7 @@ class ShadowLog:
                 "inference": {"type": cfg.inference.type, **asdict(cfg.inference)},
                 "action_key": cfg.policy.action_key,
                 "ablation": cfg.policy.ablation,
+                "sa_centers": sa_centers,
                 "tf32": cfg.tf32,
                 "dispatch": not cfg.strategy.prediction_only,
                 "speed_percent": getattr(cfg.robot, "speed_percent", None),

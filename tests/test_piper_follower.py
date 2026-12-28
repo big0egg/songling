@@ -287,6 +287,7 @@ def test_reject_external_commands_and_controller_faults(key, data):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("steps", [1, 2])
 @pytest.mark.parametrize(
     "key, failure",
     [
@@ -296,7 +297,7 @@ def test_reject_external_commands_and_controller_faults(key, data):
         (ACTION_EE, "late"),
     ],
 )
-def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch, key, failure):
+def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch, key, failure, steps):
     """Through the public loader, RTC and unmodified send_action, using only simulated IO."""
     # draccus keeps YAML paths globally. Do not replace the next test's in-memory policy.
     monkeypatch.setattr(parser, "_config_path_args", {})
@@ -321,7 +322,9 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch, key, failure):
     params = {
         "ablation": "D",
         "action_key": key,
-        "n_obs_steps": 1,
+        "n_obs_steps": steps,
+        "joint_mode": "relative" if key == ACTION_JOINT and steps == 2 else "absolute",
+        "d_sa_centers": [256, 128],
         "down_dims": [8, 16, 32],
         "num_inference_steps": 2,
     }
@@ -345,7 +348,7 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch, key, failure):
     pre.save_pretrained(folder)
     post.save_pretrained(folder)
     sampling = ActionSampling.resolve(
-        30, config.horizon, target_action_fps=10
+        30, config.horizon, target_action_fps=10, n_obs_steps=steps
     ).metadata()
     (folder / "sampling.json").write_text(json.dumps(sampling))
     (tmp_path / "run.json").write_text(
@@ -372,7 +375,8 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch, key, failure):
             "--robot.gripper_effort=740",
             "--strategy.visualize=false",
             "--strategy.gpu_geometry=false",
-            "--duration=1.35",
+            # Include the fresh history slot and a second prediction after simulated homing.
+            "--duration=2.0",
         ],
     )
 
@@ -473,6 +477,11 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch, key, failure):
         for l in (robot.root / "predictions.jsonl").read_text().splitlines()
     ]
     sent = [r for r in rows if "sent_action" in r]
+    if steps == 2:
+        assert [r["status"] for r in rows[:2]] == ["waiting", "waiting"]
+        assert not any("sent_action" in r for r in rows[:2])
+        if sent:
+            assert sent[0]["chunk_planned_ns"] == rows[1]["planned_ns"]
     if failure:
         assert not sent and rows[-1]["dispatch_error"]
         assert rows[-1]["status"] == ("expired" if failure == "late" else "ik_failed")
@@ -482,6 +491,7 @@ def test_formal_yaml_model_to_memory_bus(tmp_path, monkeypatch, key, failure):
         and 4 * len(sent) + 1 + home_count == packets
         and rows[0]["status"] == "waiting"
     )
+    assert len({r["chunk_planned_ns"] for r in sent}) >= 2
     for r in sent:
         assert len(r["candidate"]) == config.action_dim
         if key == ACTION_EE:

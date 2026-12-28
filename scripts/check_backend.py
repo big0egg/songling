@@ -15,9 +15,12 @@ def check_policy(config: FlowDP3Config, batch_size: int) -> None:
     torch.manual_seed(7)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    state = torch.randn(batch_size, 1, 23, device=device)
+    state = torch.randn(batch_size, config.n_obs_steps, 23, device=device)
     state[..., 12:15] *= 0.05
-    xyz = torch.randn(batch_size, 1, config.num_points, 3, device=device) * 0.05
+    xyz = (
+        torch.randn(batch_size, config.n_obs_steps, config.num_points, 3, device=device)
+        * 0.05
+    )
     delta = xyz - state[..., None, 12:15]
     cloud = (
         xyz
@@ -81,6 +84,7 @@ def check_backend(
     action_keys=(ACTION_JOINT, ACTION_EE),
     batch_size: int = 1,
     full_size: bool = False,
+    n_obs_steps: int = 2,
 ) -> None:
     if backend == "cpu":
         device = "cpu"
@@ -104,13 +108,15 @@ def check_backend(
                 device=device,
                 ablation=group,
                 action_key=key,
+                n_obs_steps=n_obs_steps,
+                d_sa_centers=(256, 128),
                 radius1=0.04,
                 radius2=0.14,
                 down_dims=(512, 1024, 2048) if full_size else (16, 32, 64),
             )
             check_policy(config, batch_size)
     print(
-        f"PASS  {backend} | groups={','.join(groups)} | batch={batch_size} | full_size={full_size}"
+        f"PASS  {backend} | groups={','.join(groups)} | batch={batch_size} | full_size={full_size} | obs={n_obs_steps}"
     )
 
 
@@ -122,6 +128,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--action-key", choices=(ACTION_JOINT, ACTION_EE))
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--n-obs-steps", type=int, choices=(1, 2), default=2)
     parser.add_argument("--full-size", action="store_true")
     args = parser.parse_args()
     if args.batch_size < 1:
@@ -132,4 +139,5 @@ if __name__ == "__main__":
         [args.action_key] if args.action_key else (ACTION_JOINT, ACTION_EE),
         args.batch_size,
         args.full_size,
+        args.n_obs_steps,
     )

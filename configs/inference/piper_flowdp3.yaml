@@ -7,6 +7,7 @@ policy:
   path: outputs/pick_place-D-J7-single/best_ema
 strategy:
   type: piper_shadow
+  d_sa_centers: [256, 128]  # SA1, SA2 for FlowDP3 D. Use [128, 32] for the original sampling.
   task_id: 0
   visualize: true
   warmup: 5

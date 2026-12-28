@@ -190,7 +190,8 @@ def train(a, *, skip_completed=False):
     training, validation = view.split_windows(set(a.val_recordings))
     print(
         f"Sampling {view.sampling.dataset_fps} -> {view.sampling.target_action_fps} Hz, "
-        f"stride={view.sampling.sampling_stride}, offsets={list(view.sampling.offsets)}. "
+        f"stride={view.sampling.sampling_stride}, observations={list(view.sampling.observation_offsets)}, "
+        f"offsets={list(view.sampling.offsets)}. "
         f"Train/validation windows={len(training)}/{len(validation)}, "
         f"short segments skipped={training.skipped_segments}/{validation.skipped_segments}",
         flush=True,

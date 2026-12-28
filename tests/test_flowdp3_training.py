@@ -80,16 +80,24 @@ def test_relative_j7_windows_and_saved_processors(tmp_path):
             decode(encoded)
 
 
+@pytest.mark.parametrize("steps", [1, 2])
 @pytest.mark.parametrize("key", [ACTION_JOINT, ACTION_EE])
 @pytest.mark.parametrize("group", list("ABCD"))
-def test_loss_sampling_and_restore(tmp_path, key, group):
+def test_loss_sampling_and_restore(tmp_path, key, group, steps):
     torch.manual_seed(0)
     cfg = FlowDP3Config(
-        ablation=group, action_key=key, down_dims=(16, 32, 64), num_points=512
+        ablation=group,
+        action_key=key,
+        down_dims=(16, 32, 64),
+        num_points=512,
+        n_obs_steps=steps,
+        d_sa_centers=(256, 128),
     )
     policy = get_policy_class(cfg.type)(cfg)
-    xyz = torch.randn(2, 1, 512, 3) * 0.05
-    state = torch.randn(2, 1, 23)
+    if group == "D":
+        assert policy.cloud_encoder.num_centers == (256, 128)
+    xyz = torch.randn(2, steps, 512, 3) * 0.05
+    state = torch.randn(2, steps, 23)
     delta = xyz - state[..., None, 12:15]
     cloud = (
         xyz
@@ -124,10 +132,21 @@ def test_loss_sampling_and_restore(tmp_path, key, group):
     torch.testing.assert_close(restored.select_action(batch, noise=noise), chunk[:, 0])
     restored.reset()
     frame = {k: batch[k][:, 0] for k in cfg.input_features}
-    torch.testing.assert_close(restored.select_action(frame, noise=noise), chunk[:, 0])
+    if steps == 1:
+        torch.testing.assert_close(
+            restored.select_action(frame, noise=noise), chunk[:, 0]
+        )
+    else:
+        with pytest.raises(ValueError, match="two consecutive"):
+            restored.select_action(frame)
+        encoded = restored.encode_observation(batch).view(2, 2, 128)
+        reversed_obs = {k: batch[k].flip(1) for k in cfg.input_features}
+        torch.testing.assert_close(
+            restored.encode_observation(reversed_obs).view(2, 2, 128), encoded.flip(1)
+        )
     with pytest.raises(ValueError, match="expected finite"):
         restored.predict_action_chunk(
-            {k: torch.stack([v, v], 1) for k, v in frame.items()}
+            {k: torch.stack([v] * (steps + 1), 1) for k, v in frame.items()}
         )
     restored.reset()
     assert restored.count_queued_actions() == 0

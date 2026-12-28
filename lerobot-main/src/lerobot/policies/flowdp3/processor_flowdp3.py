@@ -22,7 +22,10 @@ def make_flowdp3_pre_post_processors(config: FlowDP3Config, dataset_stats: dict 
     # Cache the raw q(t) once per chunk. The RTC worker also uses this step to
     # express the unexecuted absolute prefix relative to the new observation.
     relative = RelativeActionsProcessorStep(
-        enabled=True, action_names=list(ACTION_NAMES[config.action_key]), exclude_joints=list(GRIP)
+        enabled=True,
+        action_names=list(ACTION_NAMES[config.action_key]),
+        exclude_joints=list(GRIP),
+        reference_index=config.n_obs_steps - 1,
     )
     absolute = AbsoluteActionsProcessorStep(enabled=True, relative_step=relative)
     steps = make_default_policy_processor_steps(config, dataset_stats)

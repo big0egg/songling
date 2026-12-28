@@ -7,7 +7,9 @@ sampling:
 radius1: 0.04
 radius2: 0.14
 num_points: 2048
-n_obs_steps: 1
+# Previous and current 10 Hz observations, with action zero at the current slot.
+n_obs_steps: 2
+d_sa_centers: [256, 128]
 horizon: 16
 n_action_steps: 8
 fm_eps: 0.01

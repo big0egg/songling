@@ -11,7 +11,15 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
-from lerobot.common.piper import ACTION_EE, ACTION_JOINT, ACTION_NAMES, DISTANCE, GRIP, STATE_NAMES
+from lerobot.common.piper import (
+    ACTION_EE,
+    ACTION_JOINT,
+    ACTION_NAMES,
+    DISTANCE,
+    GRIP,
+    STATE_NAMES,
+    PiperObservationWindow,
+)
 from lerobot.datasets.piper import load_task
 from lerobot.datasets.piper.sampling import ActionSampling, sampling_for_run
 from lerobot.datasets.piper.synchronizer import PERIOD
@@ -31,7 +39,21 @@ logger = logging.getLogger(__name__)
 
 
 def prepare_acceleration(robot, policy, cfg: PiperShadowStrategyConfig) -> None:
-    """Warm up optional CUDA resources before the camera/CAN reader thread starts."""
+    """Configure point sampling before graph capture, warmup and hardware connection."""
+    centers = cfg.d_sa_centers
+    if centers is not None and policy.config.ablation == "D":
+        if (
+            len(centers) != 2
+            or any(type(n) is not int for n in centers)
+            or not 0 < centers[1] <= centers[0] <= policy.config.num_points
+        ):
+            raise ValueError("d_sa_centers requires 0 < SA2 <= SA1 <= input point count")
+        policy.cloud_encoder.num_centers = centers
+    logger.info(
+        "PiPER point sampling: FPS=%s, SA1/SA2=%s",
+        policy.config.num_points,
+        policy.cloud_encoder.num_centers,
+    )
     if cfg.gpu_geometry:
         try:
             from lerobot.processor.piper_geometry.cuda_geometry import CudaGeometry
@@ -52,7 +74,9 @@ def prepare_acceleration(robot, policy, cfg: PiperShadowStrategyConfig) -> None:
     )
 
 
-def _validate_statistics(folder: Path, joint_mode: str = "absolute", action_key: str = ACTION_JOINT) -> None:
+def _validate_statistics(
+    folder: Path, joint_mode: str = "absolute", action_key: str = ACTION_JOINT, n_obs_steps: int = 1
+) -> None:
     """Check normalization in policy coordinates, before conversion to physical joints."""
     if action_key not in ACTION_NAMES or joint_mode not in ("absolute", "relative"):
         raise ValueError("unknown PiPER action contract")
@@ -75,6 +99,8 @@ def _validate_statistics(folder: Path, joint_mode: str = "absolute", action_key:
             config = transforms[0]["config"]
             if config.get("enabled") is not True:
                 raise ValueError(f"disabled J7 conversion: {conversion}")
+            if conversion == relative and config.get("reference_index", 0) != n_obs_steps - 1:
+                raise ValueError("relative J7 requires the current frame as reference")
             if conversion == relative and (
                 config.get("action_names") != list(ACTION_NAMES[ACTION_JOINT])
                 or config.get("exclude_joints") != list(GRIP)
@@ -159,8 +185,8 @@ def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
     task, recording = load_task(cfg.strategy.task_id)
     folder = Path(policy.pretrained_path)
     run = json.loads((folder.parent / "run.json").read_text())
-    if run["policy"].get("n_obs_steps") != 1:
-        raise ValueError("PiPER requires a single-frame checkpoint trained with n_obs_steps=1")
+    if run["policy"].get("n_obs_steps") != policy.n_obs_steps:
+        raise ValueError("FlowDP3 n_obs_steps differs from run.json")
     sampling = sampling_for_run(run, policy.horizon, task.directory)
     if sampling.target_action_fps != cfg.fps:
         raise ValueError(
@@ -181,7 +207,7 @@ def validate_policy(cfg: RolloutConfig) -> tuple[Workspace, float]:
     saved_policy = {"joint_mode": "absolute", "action_key": ACTION_JOINT, **run["policy"]}
     if any(getattr(policy, k) != (tuple(v) if isinstance(v, list) else v) for k, v in saved_policy.items()):
         raise ValueError("checkpoint policy differs from run.json")
-    _validate_statistics(folder, policy.joint_mode, policy.action_key)
+    _validate_statistics(folder, policy.joint_mode, policy.action_key, policy.n_obs_steps)
     if cfg.device != "cuda" or not torch.cuda.is_available():
         raise RuntimeError("PiPER shadow requires a working CUDA device")
     cfg.task = task.description
@@ -246,6 +272,7 @@ class PiperShadowStrategy(RolloutStrategy):
         self.log = ShadowLog(
             robot,
             ctx.runtime.cfg,
+            sa_centers=policy.cloud_encoder.num_centers,
             cuda_graphs=policy.inference_graph is not None,
             compact=self.execution and isinstance(ctx.runtime.shutdown_event, LinkedEvent),
         )
@@ -278,13 +305,29 @@ class PiperShadowStrategy(RolloutStrategy):
                     sample = robot.sample
                     if sample.state is not None:
                         engine.tick(sample.inputs(), sample.metrics["planned_ns"], sample.metrics["depth_ns"])
+                    else:
+                        engine.reset()
                     ctx.hardware.robot_wrapper.get_observation()
                 if engine.failed:
                     raise RuntimeError(engine.failure_traceback)
             else:
+                history = PiperObservationWindow(policy.config.n_obs_steps, PERIOD)
+                warmup = None
+                while warmup is None:
+                    if time.monotonic() > deadline or ctx.runtime.shutdown_event.is_set():
+                        raise RuntimeError("Sync observation warmup interrupted or timed out")
+                    sample = robot.sample
+                    if sample.state is None:
+                        history.clear()
+                    else:
+                        warmup = history.push(
+                            sample.inputs(), sample.metrics["planned_ns"], sample.metrics["depth_ns"]
+                        )
+                    if warmup is None:
+                        ctx.hardware.robot_wrapper.get_observation()
                 for _ in range(self.config.warmup):
                     policy.drop_queued_actions()
-                    engine.get_action(robot.sample.inputs())
+                    engine.get_action(warmup)
         torch.cuda.synchronize()
         engine.reset()
         engine.pause()
@@ -336,6 +379,7 @@ class PiperShadowStrategy(RolloutStrategy):
         cfg = ctx.runtime.cfg
         policy = ctx.policy.policy
         rtc = isinstance(engine, PiperRTCInferenceEngine)
+        sync_history = PiperObservationWindow(policy.config.n_obs_steps, PERIOD)
         last_slot = None
         chunk_start = None
         chunk_depth = None
@@ -358,12 +402,14 @@ class PiperShadowStrategy(RolloutStrategy):
                 continue  # Drop pending warmup samples from the measurement window.
             if last_slot is not None and row["planned_ns"] - last_slot != PERIOD:
                 self._interrupt("missing observation slot")
+                sync_history.clear()
                 engine.reset()  # A superseded slot must never shift the remaining targets.
             last_slot = row["planned_ns"]
             row.update(inference_mode="rtc" if rtc else "sync", dispatch_allowed=False)
             if robot.bus.failure is not None:
                 raise RuntimeError("P02 feedback fault during inference") from robot.bus.failure
             if sample.state is None or row["depth_ns"] < start_ns:
+                sync_history.clear()
                 engine.reset()
                 row.update(status="invalid" if sample.state is None else "priming")
                 self.log.write(row)
@@ -401,8 +447,16 @@ class PiperShadowStrategy(RolloutStrategy):
                     refill_ms=result.refill_ms if result.refill else None,
                 )
             else:
-                engine.notify_observation(obs)
-                first = engine.get_action(obs)
+                window = sync_history.push(obs, last_slot, row["depth_ns"])
+                if window is None:
+                    engine.reset()
+                    row.update(status="priming", queue_remaining=0)
+                    self.log.write(row)
+                    if self.preview:
+                        self.preview.update(sample, None, self.log.fps)
+                    continue
+                engine.notify_observation(window)
+                first = engine.get_action(window)
                 index = policy.action_index
                 if index == 0:
                     chunk_start, chunk_depth = last_slot, row["depth_ns"]
@@ -425,6 +479,7 @@ class PiperShadowStrategy(RolloutStrategy):
             status = "valid"
             if ready >= deadline:
                 status = "expired"
+                sync_history.clear()
                 engine.reset()
             row.update(
                 status=status,

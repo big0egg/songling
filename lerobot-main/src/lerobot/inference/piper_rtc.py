@@ -5,6 +5,9 @@ from typing import Any
 
 import torch
 
+from lerobot.common.piper import PiperObservationWindow
+from lerobot.policies import ChunkPolicySpec, FlowDP3Config, PreTrainedPolicy
+
 from .contracts import ActionChunk, ObservationSnapshot
 from .execution import ChunkRequest
 from .rtc import RTCInferenceEngine
@@ -45,10 +48,22 @@ class PiperRTCInferenceEngine(RTCInferenceEngine):
     queue, estimates delays, checks generations and merges the normalized prefix.
     """
 
+    @staticmethod
+    def validate_policy(policy: PreTrainedPolicy) -> ChunkPolicySpec:
+        """Admit chronological FlowDP3 pairs only on the PiPER slot-driven engine."""
+        cfg = policy.config
+        if isinstance(cfg, FlowDP3Config) and cfg.n_obs_steps == 2:
+            spec = policy.chunk_inference_spec()
+            if cfg.observation_delta_indices != [-1, 0] or spec.current_observation_only:
+                raise ValueError("PiPER dual-frame RTC requires [t-1, t] observations")
+            return spec
+        return RTCInferenceEngine.validate_policy(policy)
+
     def __init__(self, **kwargs: Any) -> None:
         """Keep the displayed prediction alongside the native queue."""
         super().__init__(**kwargs)
         self._period_ns = round(1e9 / self._fps)
+        self._history = PiperObservationWindow(self._policy.config.n_obs_steps, self._period_ns)
         self._latest: _Prediction | None = None
         self._worker_start_ns = 0
         self._aligned: torch.Tensor | None = None
@@ -75,6 +90,7 @@ class PiperRTCInferenceEngine(RTCInferenceEngine):
         self._aligned = None
         super().reset()
         with self._runtime.lock:
+            self._history.clear()
             self._latest = None
             self._first_use = False
 
@@ -82,6 +98,8 @@ class PiperRTCInferenceEngine(RTCInferenceEngine):
         """Prevent a pending step from surviving a pause."""
         self._aligned = None
         super().pause()
+        with self._runtime.lock:
+            self._history.clear()
 
     def _next_request(self) -> ChunkRequest | None:
         # The worker clears pending after warmup or acceptance. Only the slot
@@ -133,6 +151,15 @@ class PiperRTCInferenceEngine(RTCInferenceEngine):
             if self.failed:
                 raise RuntimeError(self.failure_traceback or "PiPER RTC worker failed")
             size = self.action_queue.qsize()
+            if not runtime.active:
+                return "waiting"
+            # Sample every slot, including while the worker is busy or the queue is full.
+            # Only the current slot timestamps anchor the request and its action zero.
+            window = self._history.push(frame, planned_ns, depth_ns)
+            if window is None:
+                if size or runtime.has_executed or runtime.pending is not None:
+                    return "invalid_history"
+                return "waiting"
             latest = self._latest
             if size:
                 assert latest is not None
@@ -151,7 +178,7 @@ class PiperRTCInferenceEngine(RTCInferenceEngine):
                 return "starved"
 
             if runtime.should_request():
-                runtime.begin(ObservationSnapshot(frame, depth_ns / 1e9, task, version, str(planned_ns)))
+                runtime.begin(ObservationSnapshot(window, depth_ns / 1e9, task, version, str(planned_ns)))
             if not size:
                 return "waiting"
 

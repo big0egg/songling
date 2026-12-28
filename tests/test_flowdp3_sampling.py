@@ -151,6 +151,34 @@ def test_every_anchor_and_both_readers_use_the_same_stride(dataset_30hz, group, 
     assert stats["action"]["std"][0] == used.std(correction=0)
 
 
+def test_dual_requires_history_on_action_clock(dataset_30hz):
+    view = PiperTrainingView.from_task_id(
+        0,
+        FlowDP3Config(n_obs_steps=2, num_points=512),
+        datasets_root=dataset_30hz,
+        target_action_fps=10,
+    )
+    plan = view.sampling
+    assert list(plan.observation_offsets) == [-3, 0] and plan.required_frames == 49
+    assert plan == ActionSampling.from_metadata(plan.metadata(), 16)
+    assert view[48][STATE][:, 0].tolist() == [46, 49]
+    with pytest.raises(ValueError, match="49 consecutive frames"):
+        view.split_windows({"two"})
+    with pytest.raises(ValueError, match="sampling metadata"):
+        ActionSampling.from_metadata(
+            plan.metadata() | {"observation_offsets": [-1, 0]}, 16
+        )
+    with pytest.raises(ValueError, match="n_obs_steps"):
+        sampling_for_run(
+            {
+                "policy": {"n_obs_steps": 2},
+                "sampling": ActionSampling.resolve(10, 16).metadata(),
+            },
+            16,
+            "",
+        )
+
+
 def test_short_and_inconsistent_segments(dataset_30hz):
     cfg = FlowDP3Config(ablation="A", num_points=512)
     view = PiperTrainingView.from_task_id(

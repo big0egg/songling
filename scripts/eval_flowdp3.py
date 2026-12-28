@@ -15,10 +15,8 @@ from torch.utils.data import DataLoader, Subset
 
 
 def validate_pointcloud(run: dict, cfg: FlowDP3Config) -> None:
-    if run.get("policy", {}).get("n_obs_steps") != 1:
-        raise ValueError(
-            "Expected a single-frame FlowDP3 run with n_obs_steps=1. Retrain this checkpoint."
-        )
+    if run.get("policy", {}).get("n_obs_steps") != cfg.n_obs_steps:
+        raise ValueError(f"Expected a FlowDP3 run with n_obs_steps={cfg.n_obs_steps}")
     if run.get("pointcloud") != cfg.pointcloud_contract:
         raise ValueError(
             "checkpoint point cloud representation or encoder version differs"

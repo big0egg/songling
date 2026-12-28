@@ -666,6 +666,7 @@ def test_revoked_during_observation_keeps_the_consumed_frame(command):
     ctx = ctrl._ctx
     ctx.runtime.cfg.duration = 0
     ctx.policy.policy = Mock()
+    ctx.policy.policy.config.n_obs_steps = 2
     robot.sample = sample(0, sent=False)
     frame = sample(1, sent=False)
     rec = Mock(active=True, last_ns=robot.sample.metrics["planned_ns"])

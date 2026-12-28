@@ -133,8 +133,11 @@ def test_fixed_state_and_factory(tmp_path):
     cfg = draccus.decode(PreTrainedConfig, {"type": "flowdp3", "action_key": ACTION_EE})
     assert cfg.observation_delta_indices == [0]
     assert cfg.action_delta_indices == list(range(16))
-    with pytest.raises(ValueError, match="n_obs_steps=1"):
-        FlowDP3Config(n_obs_steps=2)
+    pair = FlowDP3Config(n_obs_steps=2)
+    assert pair.observation_delta_indices == [-1, 0]
+    assert pair.action_delta_indices == list(range(16))
+    with pytest.raises(ValueError, match="n_obs_steps"):
+        FlowDP3Config(n_obs_steps=3)
     assert cfg.input_features[STATE].shape == (23,) and cfg.action_dim == 10
     assert cfg.input_features[DISTANCE].shape == (2048, 4)
     legacy = FlowDP3Config(num_points=512)

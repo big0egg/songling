@@ -97,6 +97,8 @@ class PiperSession(RolloutController):
                     "task": task.name,
                     "policy": cfg.policy.type,
                     "checkpoint": str(cfg.policy.pretrained_path),
+                    "n_obs_steps": cfg.policy.n_obs_steps,
+                    "sa_centers": self._ctx.policy.policy.cloud_encoder.num_centers,
                     "fps": cfg.fps,
                     "inference": "guided_rtc",
                     "calibration_id": ws.profile["calibration_id"],

@@ -1,4 +1,4 @@
-"""Fixed-shape FP32 inference graph for a single FlowDP3 D observation."""
+"""Fixed-shape FP32 inference graph for one FlowDP3 D observation window."""
 
 from typing import TYPE_CHECKING
 
@@ -54,7 +54,7 @@ class FlowDP3Graph:
         for key, dest in self.inputs.items():
             src = batch[key]
             if src.shape != dest.shape or src.dtype != dest.dtype or src.device != dest.device:
-                raise ValueError(f"expected one FP32 CUDA frame for {key}")
+                raise ValueError(f"expected one FP32 CUDA observation window for {key}")
         policy.cloud_encoder.validate_vectors(batch[policy.config.cloud_key])
         if noise is None:
             # Draw once per query, independently of graph capture and warmup.

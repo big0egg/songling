@@ -1,4 +1,4 @@
-"""Single-frame FlowDP3 and timed LeRobot RTC tests without hardware or deployed weights."""
+"""FlowDP3 observation windows and timed RTC tests without hardware or deployed weights."""
 
 import time
 from pathlib import Path
@@ -20,6 +20,7 @@ from lerobot.inference import (
     PiperRTCInferenceEngine,
     create_inference_engine,
     supports_rtc_inference,
+    validate_local_chunk_policy,
 )
 from lerobot.policies import (
     FlowDP3Config,
@@ -58,11 +59,12 @@ def frame():
     return {STATE: np.zeros(23, np.float32), DISTANCE: np.zeros((512, 4), np.float32)}
 
 
-def setup_engine(device="cpu", joint_mode="absolute"):
+def setup_engine(device="cpu", joint_mode="absolute", steps=1):
     config = rtc_config()
     cfg = FlowDP3Config(
         device=device,
         joint_mode=joint_mode,
+        n_obs_steps=steps,
         down_dims=(8, 16, 32),
         num_points=512,
         num_inference_steps=2,
@@ -211,10 +213,11 @@ def test_real_rtc_worker_warmup_and_prefix(device):
         engine.stop()
 
 
+@pytest.mark.parametrize("steps", [1, 2])
 @pytest.mark.parametrize("delay", [1, 2, 4])
 @pytest.mark.parametrize("joint_mode", ["absolute", "relative"])
-def test_slot_alignment_and_prefix_across_delays(delay, joint_mode):
-    policy, engine = setup_engine(joint_mode=joint_mode)
+def test_slot_alignment_and_prefix_across_delays(delay, joint_mode, steps):
+    policy, engine = setup_engine(joint_mode=joint_mode, steps=steps)
     release = Event()
     started = Event()
     base = time.monotonic_ns() - 15 * PERIOD
@@ -223,6 +226,10 @@ def test_slot_alignment_and_prefix_across_delays(delay, joint_mode):
     draws = []
 
     def predict(batch, inference_delay, prev_chunk_left_over):
+        if steps == 2:
+            current = len(draws) * REPLAN_STEPS
+            assert batch[STATE][0, :, 0].tolist() == [current - 0.5, current + 0.5]
+            assert batch[DISTANCE][0, :, 0, 0].tolist() == [current - 1, current]
         draws.append((inference_delay, prev_chunk_left_over))
         if len(draws) == 2:
             started.set()
@@ -235,12 +242,17 @@ def test_slot_alignment_and_prefix_across_delays(delay, joint_mode):
         now[0] = base + i * PERIOD
         observation = frame()
         observation[STATE][:] = 2 * (i + 1)
+        observation[DISTANCE][:, 0] = i
         return engine.tick(observation, now[0], now[0])
 
     policy.predict_action_chunk = Mock(side_effect=predict)
     engine.start()
     engine.resume()
     try:
+        if steps == 2:
+            with pytest.raises(ValueError, match="temporal"):
+                validate_local_chunk_policy(policy)
+            assert tick(-1) == "waiting" and engine._runtime.pending is None
         assert tick(0) == "waiting"
         wait_for(engine, lambda: engine.action_queue.qsize() == 16)
         for i in range(1, REPLAN_STEPS + delay):
@@ -270,6 +282,34 @@ def test_slot_alignment_and_prefix_across_delays(delay, joint_mode):
         assert engine.dispatch_allowed() is False
     finally:
         release.set()
+        engine.stop()
+
+
+def test_dual_rtc_discards_history_on_reset_pause_and_gap():
+    policy, engine = setup_engine(steps=2)
+    base = time.monotonic_ns() - 10 * PERIOD
+    policy.predict_action_chunk = Mock(return_value=torch.zeros(1, 16, 7))
+    engine.start()
+    engine.resume()
+    try:
+        for i in [0, 1, 2, 4]:
+            instant = base + i * PERIOD
+            assert engine.tick(frame(), instant, instant) == "waiting"
+            assert engine._runtime.pending is None
+            if i == 0:
+                engine.reset()
+            if i == 1:
+                engine.pause()
+                engine.resume()
+        policy.predict_action_chunk.assert_not_called()
+        assert engine.tick(frame(), instant + PERIOD, instant + PERIOD) == "waiting"
+        wait_for(engine, lambda: engine.action_queue.qsize() == 16)
+        assert (
+            engine.tick(frame(), instant + 2 * PERIOD, instant + PERIOD)
+            == "invalid_history"
+        )
+        assert engine.get_action() is None
+    finally:
         engine.stop()
 
 
@@ -327,7 +367,10 @@ def test_metrics_use_actual_refill_and_source_latency():
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("mode", ["rtc", "sync"])
-def test_rollout_yaml_to_shadow_log_without_hardware(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("steps", [1, 2])
+def test_rollout_yaml_to_shadow_log_without_hardware(
+    tmp_path, monkeypatch, mode, steps
+):
     """Use the real CLI parser, saved processors, strategy and queue with a synthetic observer."""
     import json
     import sys
@@ -359,7 +402,9 @@ def test_rollout_yaml_to_shadow_log_without_hardware(tmp_path, monkeypatch, mode
     workspace.write_text(json.dumps(profile))
     params = {
         "ablation": "D",
-        "n_obs_steps": 1,
+        "n_obs_steps": steps,
+        "joint_mode": "relative" if steps == 2 else "absolute",
+        "d_sa_centers": [256, 128],
         "down_dims": [8, 16, 32],
         "num_inference_steps": 2,
     }
@@ -374,7 +419,7 @@ def test_rollout_yaml_to_shadow_log_without_hardware(tmp_path, monkeypatch, mode
     pre, post = make_pre_post_processors(cfg, dataset_stats=stats)
     pre.save_pretrained(folder)
     post.save_pretrained(folder)
-    sampling = ActionSampling.resolve(10, cfg.horizon).metadata()
+    sampling = ActionSampling.resolve(10, cfg.horizon, n_obs_steps=steps).metadata()
     (folder / "sampling.json").write_text(json.dumps(sampling))
     (tmp_path / "run.json").write_text(
         json.dumps(
@@ -449,6 +494,7 @@ def test_rollout_yaml_to_shadow_log_without_hardware(tmp_path, monkeypatch, mode
         strategy.teardown(ctx)
     PiperObserver.send_action.assert_not_called()
     root = ctx.hardware.robot_wrapper.inner.root
+    assert json.loads((root / "metadata.json").read_text())["sa_centers"] == [256, 128]
     rows = [
         json.loads(line)
         for line in (root / "predictions.jsonl").read_text().splitlines()

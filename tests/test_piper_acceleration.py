@@ -1,16 +1,71 @@
 """PiPER inference acceleration tests. No camera, CAN or training dataset required."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import draccus
 import numpy as np
 import pytest
 import torch
-from lerobot.common.piper import DISTANCE, STATE
+import yaml
+from lerobot.common.piper import ACTION_EE, ACTION_JOINT, DISTANCE, STATE
 from lerobot.policies import FlowDP3Config, get_policy_class
 from lerobot.processor.piper_geometry import PointCloudPipeline
-from lerobot.rollout.configs import PiperShadowStrategyConfig
+from lerobot.rollout.configs import PiperShadowStrategyConfig, RolloutStrategyConfig
 from lerobot.rollout.strategies.piper_shadow import prepare_acceleration
+
+
+@pytest.mark.parametrize("suffix", ["", "_rtc", "_execute"])
+@pytest.mark.parametrize("action_key", [ACTION_JOINT, ACTION_EE])
+@torch.no_grad()
+def test_d_rollout_sampling_before_capture(suffix: str, action_key: str) -> None:
+    path = Path(f"configs/inference/piper_flowdp3{suffix}.yaml")
+    strategy = draccus.decode(
+        RolloutStrategyConfig, yaml.safe_load(path.read_text())["strategy"]
+    )
+    assert isinstance(strategy, PiperShadowStrategyConfig)
+    assert strategy.d_sa_centers == (256, 128)
+    strategy.gpu_geometry = False
+    cfg = FlowDP3Config(action_key=action_key, down_dims=(8, 16, 32), radius2=0.14)
+    policy = get_policy_class("flowdp3")(cfg).eval()
+    encoder = policy.cloud_encoder
+    assert encoder.num_centers == (128, 32)
+    captured = []
+    with patch.object(
+        policy, "enable_inference_graph", lambda: captured.append(encoder.num_centers)
+    ):
+        prepare_acceleration(SimpleNamespace(gpu_geometry=None), policy, strategy)
+    assert captured == ([(256, 128)] if strategy.cuda_graphs else [])
+    assert cfg.num_points == 2048 and encoder.num_neighbors == (32, 32)
+    assert (encoder.radius1, encoder.radius2) == (0.04, 0.14)
+    xyz = torch.randn(1, 2048, 3) * 0.1
+    _, info = encoder(
+        torch.cat((xyz, xyz.norm(dim=-1, keepdim=True)), -1), return_debug=True
+    )
+    assert info["center_indices1"].shape == (1, 256)
+    assert info["center_indices2"].shape == (1, 128)
+
+
+def test_d_sampling_override_is_scoped_and_checked() -> None:
+    robot = SimpleNamespace(gpu_geometry=None)
+    policy = Mock(inference_graph=None)
+    policy.config.num_points = 2048
+    policy.config.ablation = "B"
+    policy.cloud_encoder.num_centers = (128, 32)
+    prepare_acceleration(
+        robot, policy, PiperShadowStrategyConfig(d_sa_centers=(256, 128))
+    )
+    assert policy.cloud_encoder.num_centers == (128, 32)
+    policy.config.ablation = "D"
+    prepare_acceleration(robot, policy, PiperShadowStrategyConfig())
+    assert policy.cloud_encoder.num_centers == (128, 32)
+    for centers in [(128, 256), (256, 0), (2049, 128)]:
+        with pytest.raises(ValueError, match="SA2"):
+            prepare_acceleration(
+                robot, policy, PiperShadowStrategyConfig(d_sa_centers=centers)
+            )
+    assert policy.cloud_encoder.num_centers == (128, 32)
 
 
 def test_acceleration_is_optional_and_capture_failure_retains_original_policy():
@@ -74,15 +129,20 @@ def test_cuda_depth_matches_first_in_voxel_and_cpu_order(focal, backend):
 
 @pytest.mark.gpu
 @requires_cuda
+@pytest.mark.parametrize("steps", [1, 2])
 @torch.inference_mode()
-def test_capture_preserves_draws_across_resets_and_keeps_checks():
+def test_capture_preserves_draws_across_resets_and_keeps_checks(steps):
     cfg = FlowDP3Config(
-        device="cuda", num_points=512, down_dims=(16, 32, 64), num_inference_steps=2
+        device="cuda",
+        num_points=512,
+        down_dims=(16, 32, 64),
+        num_inference_steps=2,
+        n_obs_steps=steps,
     )
     policy = get_policy_class("flowdp3")(cfg).eval().cuda()
-    xyz = torch.randn(1, 1, 512, 3, device="cuda") * 0.1
+    xyz = torch.randn(1, steps, 512, 3, device="cuda") * 0.1
     obs = {
-        STATE: torch.randn(1, 1, 23, device="cuda"),
+        STATE: torch.randn(1, steps, 23, device="cuda"),
         DISTANCE: torch.cat((xyz, xyz.norm(dim=-1, keepdim=True)), -1),
     }
     noise = torch.randn(1, 16, 7, device="cuda")

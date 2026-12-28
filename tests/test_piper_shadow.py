@@ -183,7 +183,7 @@ def test_checkpoint_clock_checked_before_access(tmp_path, monkeypatch):
     monkeypatch.setattr(
         piper_shadow,
         "_validate_statistics",
-        lambda folder, joint_mode, action_key: None,
+        lambda folder, joint_mode, action_key, n_obs_steps: None,
     )
     monkeypatch.setattr(piper_shadow.torch.cuda, "is_available", lambda: True)
     assert validate_shadow(cfg) == (ws, recording["max_sync_ms"])

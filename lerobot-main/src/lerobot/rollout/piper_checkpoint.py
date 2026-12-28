@@ -48,7 +48,7 @@ def _export(checkpoint: Path, folder: Path) -> int:
     if run != json.loads((checkpoint.parent / "run.json").read_text()):
         raise ValueError("latest.pt and run.json belong to different training configurations")
     cfg = FlowDP3Config(**run["policy"])
-    if run["policy"].get("n_obs_steps") != 1 or run["pointcloud"] != cfg.pointcloud_contract:
+    if run["policy"].get("n_obs_steps") != cfg.n_obs_steps or run["pointcloud"] != cfg.pointcloud_contract:
         raise ValueError("incompatible FlowDP3 observation or point cloud in latest.pt")
     task, _ = load_task(run["task_id"])
     sampling = sampling_for_run(run, cfg.horizon, task.directory)
@@ -63,7 +63,7 @@ def _export(checkpoint: Path, folder: Path) -> int:
     evaluation = _validation(checkpoint.parent / "metrics.jsonl", step)
     pre.save_pretrained(folder)
     post.save_pretrained(folder)
-    _validate_statistics(folder, cfg.joint_mode, cfg.action_key)
+    _validate_statistics(folder, cfg.joint_mode, cfg.action_key, cfg.n_obs_steps)
     policy.save_pretrained(folder)
     (folder / "sampling.json").write_text(json.dumps(sampling.metadata(), indent=2))
     if evaluation is not None:

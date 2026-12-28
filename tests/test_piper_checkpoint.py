@@ -16,8 +16,8 @@ from lerobot.rollout.strategies.piper_shadow import _validate_statistics
 from safetensors.torch import load_file
 
 
-def snapshot(root, mode="absolute", step=20, *, action_key="action_joint"):
-    params = {"down_dims": [8, 16, 32], "n_obs_steps": 1}
+def snapshot(root, mode="absolute", step=20, *, action_key="action_joint", steps=1):
+    params = {"down_dims": [8, 16, 32], "n_obs_steps": steps}
     if action_key != "action_joint":
         params["action_key"] = action_key
     if mode == "relative":
@@ -27,7 +27,9 @@ def snapshot(root, mode="absolute", step=20, *, action_key="action_joint"):
         "policy": params,
         "task_id": 0,
         "pointcloud": config.pointcloud_contract,
-        "sampling": ActionSampling.resolve(10, config.horizon).metadata(),
+        "sampling": ActionSampling.resolve(
+            10, config.horizon, n_obs_steps=steps
+        ).metadata(),
     }
     (root / "run.json").write_text(json.dumps(run))
     stats = {
@@ -89,10 +91,11 @@ def test_e10_snapshot_uses_ten_action_statistics(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["absolute", "relative"])
+@pytest.mark.parametrize("steps", [1, 2])
 def test_last_is_exact_ema_with_own_processors_and_validation(
-    tmp_path, monkeypatch, mode
+    tmp_path, monkeypatch, mode, steps
 ):
-    saved = snapshot(tmp_path, mode)
+    saved = snapshot(tmp_path, mode, steps=steps)
     best = tmp_path / "best_ema"
     best.mkdir()
     (best / "evaluation.json").write_text('{"step":10,"val/action_mse":0.1}')
@@ -103,7 +106,11 @@ def test_last_is_exact_ema_with_own_processors_and_validation(
     folder = tmp_path / "last_ema"
     assert Path(cfg.policy.pretrained_path) == folder
     assert cfg.policy.joint_mode == mode
-    _validate_statistics(folder, mode)
+    assert cfg.policy.n_obs_steps == steps
+    _validate_statistics(folder, mode, n_obs_steps=steps)
+    if steps == 2 and mode == "relative":
+        with pytest.raises(ValueError, match="current frame"):
+            _validate_statistics(folder, mode, n_obs_steps=1)
     weights = load_file(folder / "model.safetensors")
     torch.testing.assert_close(weights, saved["ema"]["averages"], rtol=0, atol=0)
     assert (

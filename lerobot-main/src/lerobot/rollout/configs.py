@@ -104,6 +104,8 @@ class PiperShadowStrategyConfig(RolloutStrategyConfig):
     use_cudnn: bool = True
     gpu_geometry: bool = False
     cuda_graphs: bool = False
+    # Override the D encoder only at rollout. Omit to keep the checkpoint's sampling.
+    d_sa_centers: tuple[int, int] | None = None
 
 
 @RolloutStrategyConfig.register_subclass("piper")

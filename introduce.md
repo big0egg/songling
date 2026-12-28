@@ -153,14 +153,14 @@ python -m lerobot.scripts.piper_replay --task_id 0 --export
 
 ### 2.2 训练 D/J7
 
-本节以单帧 D/J7 为例。模型读取 23 维状态和 2,048 个相对夹爪中心的矢量点，一次预测从当前帧开始的 16 步关节角与夹爪开度。
+默认训练 **双帧 D/J7**。每帧包含 23 维状态和 2,048 个相对该帧夹爪中心的矢量点。两帧共享自研末端关系编码器，按时间顺序拼接成 256 维观测特征。D 组训练和推理的 SA1、SA2 默认各取 256、128 个中心。
 
-默认留出 `episode_000002` 验证，其余示教用于训练。两侧各需至少一个连续 16 帧的窗口。更换验证轨迹用 `--val-recordings episode_000005`。
+在 10 Hz 下，模型读取 `[t-1, t]`，预测 `[t, …, t+15]`。默认留出 `episode_000002` 验证，其余示教用于训练。每侧至少需要连续 17 帧有效数据，不跨断帧或轨迹边界。更换验证轨迹用 `--val-recordings episode_000005`。
 
-**相对关节角实验**复用现有导出数据，无需重新录制或导出。每个动作窗口的 16 步关节目标都减去窗口起始帧的实测 J1–J6，夹爪保持绝对开度。训练脚本仅用训练窗口重新计算关节偏移的均值和标准差。
+**相对关节角实验**复用现有导出数据，无需重新录制或导出。16 步关节目标都减去当前帧 `t` 的实测 J1–J6，夹爪保持绝对开度。训练脚本仅用训练窗口拟合统计量。双帧模型需要新建训练目录，单帧权重可继续按原配置推理。
 
 ```bash
-RUN=outputs/pick_place-D-J7-REL-seed42
+RUN=outputs/pick_place-D-J7-REL-obs2-seed42
 python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joint \
   --joint-mode relative --device cuda --batch-size 80 --seed 42 \
   --steps 50000 --val-every 5000 --save-every 5000 \
@@ -172,7 +172,7 @@ python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joi
 | `--task-id` | `0` 抓取放置、`1` 堆叠、`2` 开抽屉 | `0` |
 | `--ablation` | 选一组。`A` 基座 XYZ + PointNet++，`B` 相对夹爪的位移和距离 + PointNet++，`C` 基座 XYZ + 关系编码器，`D` 相对夹爪的位移和距离 + 关系编码器。真机执行选 `D` | `D` |
 | `--action-key` | `action_joint` 为 J7（六关节角和夹爪开度），`action_ee` 为 E10（末端位置 3 维、旋转 6 维和夹爪开度）。E10 只支持绝对位姿 | `action_joint` |
-| `--joint-mode` | `absolute` 绝对关节角，`relative` 相对窗口起点的关节角偏移。**仅 `action_joint` 可选 `relative`**，夹爪始终用绝对开度 | `absolute`，本例显式选 `relative` |
+| `--joint-mode` | `absolute` 绝对关节角，`relative` 相对当前帧的关节角偏移。**仅 `action_joint` 可选 `relative`**，夹爪始终用绝对开度 | `absolute`，本例显式选 `relative` |
 | `--device` | `cuda` 使用 GPU（ROCm 和 NVIDIA 都填这个），`cpu` 用于 CPU 测试 | `cuda` |
 | `--batch-size` | 正整数，每步训练的窗口数。显存不足时可减小 | `80` |
 | `--seed` | 整数随机种子。同一组对照实验使用相同值 | `42` |
@@ -189,7 +189,7 @@ python scripts/train_flowdp3.py --task-id 0 --ablation D --action-key action_joi
 | `--val-recordings` | 一个或多个原始轨迹编号，默认 `episode_000002`。例如 `--val-recordings episode_000002 episode_000005` 将整条示教留作验证，训练集也要留有可用轨迹。 |
 | `--val-windows` | 非负整数。默认 `0` 使用全部验证窗口，正整数限制验证窗口数，例如 `8`。 |
 | `--target-action-fps` | 目标动作频率，正整数，须整除数据集帧率。10 Hz 数据可填 `1`、`2`、`5`、`10`。默认配置为 `10`，当前推理要求 `10`。 |
-| `--sampling-stride` | 默认配置为 `auto`，也可填正整数。数据集帧率必须等于目标频率乘以步长，例如 10 Hz 数据选 `5` Hz 时步长为 `2`。每个 16 步窗口至少需 `15 × 步长 + 1` 帧连续数据。 |
+| `--sampling-stride` | 默认 `auto`。观测和动作使用同一采样步长，等于数据集帧率除以目标频率，须为正整数。双帧窗口需要连续 `16 × 步长 + 1` 帧，单帧需要 `15 × 步长 + 1` 帧。 |
 | `--full-size` | 开关，强制设置网络各层宽度为 `[512, 1024, 2048]`。省略则沿用 YAML，当前默认文件已是这个尺寸。 |
 | `--warmup` | 整数，默认 `0` 使用恒定学习率。填 `1` 到 `steps − 1` 时，先预热指定步数，再按余弦衰减。 |
 | `--stop-after` | 从 `1` 到 `--steps` 的整数，表示**累计到第几步暂停**。例如总步数 `50000`、此项 `20000`，会在第 20,000 步保存完整断点并退出。省略则跑到计划总步数。 |
@@ -266,13 +266,13 @@ python scripts/summarize_ablation.py outputs/ablation/pick_place/J7 --groups A B
 
 ### 3.1 选择权重，核对单臂接线
 
-在 NVIDIA 笔记本上选择与当前标定匹配的 D 组权重。推理从权重自动识别 J7、J7-REL 或 E10。J7-REL 用起始实测角还原绝对目标，RTC 用新观测重新计算剩余目标的相对量。E10 在当前步出队时用 Placo 做一次逆解。驱动始终接收绝对 J7。
+在 NVIDIA 笔记本上选择与当前标定匹配的 D 组权重。推理自动识别观测帧数及 J7、J7-REL 或 E10。J7-REL 用本次重规划的当前帧实测角还原绝对目标，RTC 用同一帧重新计算剩余目标的相对量。E10 在当前步出队时用 Placo 做一次逆解。驱动始终接收绝对 J7。
 
 ```bash
 cd /home/mecx/songling
 conda activate lerobot-cuda
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-RUN=outputs/pick_place-D-J7-seed42-20261223-204259
+RUN=outputs/pick_place-D-J7-REL-obs2-seed42
 POLICY="$RUN/best_ema"  # 最优模型。换用最近断点时改成 POLICY="$RUN/latest.pt"
 ls -ld "$RUN/run.json" "$POLICY"
 ip -details -statistics link show dev can0
@@ -282,7 +282,7 @@ ip -details -statistics link show dev can0
 |---|---|
 | `cd`、`conda activate` 后的值 | 分别填 NVIDIA 笔记本的仓库路径和已安装推理依赖的环境名。示例为 `/home/mecx/songling`、`lerobot-cuda`。 |
 | `PYTHONPATH` | 将当前仓库根目录 `$PWD` 加到 Python 搜索路径最前面，保留已有路径。进入仓库后原样执行。 |
-| `RUN` | 填含 `run.json` 的实验目录。相对 J7 示例为 `RUN=outputs/pick_place-D-J7-REL-seed42`。改完 `RUN` 后重新设置 `POLICY`。 |
+| `RUN` | 填含 `run.json` 的实验目录。示例使用第 2.2 节训练完成的双帧模型。使用已有单帧模型时换成对应目录，再重新设置 `POLICY`。 |
 | `POLICY="$RUN/best_ema"` | 使用验证集 `val/action_mse` 最低的 EMA。保留完整的 `best_ema/` 目录。 |
 | `POLICY="$RUN/latest.pt"` | 使用最近一次保存的 EMA。首次启动在连接设备前生成 `last_ema/`，后续复用，断点更新后自动重新转换。 |
 | `dev can0`、`-details`、`-statistics` | 填实际接口名，如 `can0` 或 `can1`。后两项显示接口配置与计数。换接口时，预览和执行命令也要加对应的 `--robot.interface=can1`。 |
@@ -318,6 +318,8 @@ sudo ip link set dev can0 type can bitrate 1000000 listen-only off &&
 
 预览和真机默认采用 **16/8/4**。每次预测 16 步，队列剩 8 步时用新观测请求下一次预测，取剩余动作的前 4 步引导新动作块。控制频率为 10 Hz，通常每 8 步（0.8 秒）重规划一次。推理期间继续执行旧队列，新动作块接管时跳过已过期的步。实际执行步数会随推理延迟变化。
 
+**双帧时序**　观测每 100 ms 更新。第 8 拍重规划使用第 7、8 拍，第 16 拍使用第 15、16 拍。开始和暂停恢复后先等两帧新观测，通常多等 100 ms。预热、暂停、回位和上一轮的帧不会带入新一轮。双帧权重须附带标注观测和动作索引的 `sampling.json`，旧版从上一拍开始预测的双帧权重需要重训。
+
 ```bash
 lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
   --policy.path="$POLICY" --robot.single_arm=true --duration=60
@@ -325,7 +327,7 @@ lerobot-rollout --config_path=configs/inference/piper_flowdp3_rtc.yaml \
 
 | 预览参数 | 可填值与默认行为 |
 |---|---|
-| `--config_path` | 两份只预测配置任选其一。`configs/inference/piper_flowdp3_rtc.yaml` 为 Guided RTC（D 组），[configs/inference/piper_flowdp3.yaml](configs/inference/piper_flowdp3.yaml) 为同步预测（B 或 D 组）。均要求单帧、2,048 个矢量点、10 Hz。 |
+| `--config_path` | 两份只预测配置任选其一。`configs/inference/piper_flowdp3_rtc.yaml` 为 Guided RTC（D 组），[configs/inference/piper_flowdp3.yaml](configs/inference/piper_flowdp3.yaml) 为同步预测（B 或 D 组）。均支持单帧和双帧，要求每帧 2,048 个矢量点、10 Hz。 |
 | `--policy.path` | 用第 3.1 节的 `"$POLICY"` 覆盖 YAML 默认路径。绝对或相对模式随权重读取，无需添加训练参数 `--joint-mode`。 |
 | `--robot.single_arm` | `true` 表示只接 P02 且 CAN 为正常模式（本例），`false` 为只听模式（预览默认值，要求 `LISTEN-ONLY`）。两种预览都不发送动作。 |
 | `--duration` | 每轮预测的时长上限，填有限的非负秒数。`60` 表示 60 秒，默认 `0` 表示不限时。 |

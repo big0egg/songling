@@ -8,6 +8,7 @@ from torch import Tensor, nn
 
 from lerobot.common.piper import STATE
 from lerobot.policies.checkpoint import SafetensorsCheckpoint
+from lerobot.policies.chunk import ChunkPolicySpec, ExecutionMode
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.rtc import RTCProcessor
 from lerobot.utils.constants import ACTION
@@ -41,10 +42,13 @@ class FlowDP3Policy(PreTrainedPolicy):
                 )
             else:
                 self.cloud_encoder = EERelationPointNetPPEncoder(
-                    *radii, input_representation=config.representation, debug_checks=True
+                    *radii,
+                    input_representation=config.representation,
+                    num_centers=config.d_sa_centers if config.ablation == "D" else (128, 32),
+                    debug_checks=True,
                 )
         self.state_encoder = nn.Sequential(nn.Linear(23, 64), nn.ReLU(), nn.Linear(64, 64))
-        self.model = ConditionalUnet1D(config.action_dim, config.down_dims)
+        self.model = ConditionalUnet1D(config.action_dim, config.down_dims, 128 * config.n_obs_steps)
         self.inference_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         self.inference_graph: FlowDP3Graph | None = None
         self.init_rtc_processor()
@@ -52,6 +56,17 @@ class FlowDP3Policy(PreTrainedPolicy):
 
     def supports_rtc(self) -> bool:
         return True
+
+    def chunk_inference_spec(self) -> ChunkPolicySpec:
+        if self.config.n_obs_steps == 1:
+            return super().chunk_inference_spec()
+        # Only a runner collecting observations on every control slot can supply this window.
+        return ChunkPolicySpec(
+            prediction_steps=self.config.horizon,
+            execution_steps=self.config.n_action_steps,
+            modes=(ExecutionMode.CHUNK, ExecutionMode.RTC_GUIDED),
+            current_observation_only=False,
+        )
 
     def init_rtc_processor(self) -> None:
         rtc = self.config.rtc_config
@@ -73,7 +88,7 @@ class FlowDP3Policy(PreTrainedPolicy):
             if key.endswith(".cond_encoder.1.weight") and shapes.get(key) != tuple(param.shape):
                 raise ValueError(
                     f"Incompatible FlowDP3 FiLM weights for {key}. "
-                    "Use a matching U-Net trained with n_obs_steps=1."
+                    f"Use a matching U-Net trained with n_obs_steps={model.config.n_obs_steps}."
                 )
         if isinstance(model.cloud_encoder, PointNetPPEncoder):
             required = {f"cloud_encoder.global_mlp.{k}" for k in model.cloud_encoder.global_mlp.state_dict()}
@@ -106,18 +121,20 @@ class FlowDP3Policy(PreTrainedPolicy):
                 raise ValueError("missing or invalid action_is_pad")
 
     def encode_observation(self, batch: dict[str, Tensor]) -> Tensor:
-        """Return the current frame's 64 point and 64 state features."""
+        """Concatenate 64 cloud and 64 state features per frame, oldest first."""
         self.validate_batch(batch, require_action=False)
         return self._encode_observation(batch)
 
     def _encode_observation(self, batch: dict[str, Tensor]) -> Tensor:
-        points = self.cloud_encoder(batch[self.config.cloud_key][:, 0])
-        state = self.state_encoder(batch[STATE][:, 0])
-        return torch.cat((points, state), dim=-1)
+        points = self.cloud_encoder(batch[self.config.cloud_key].flatten(0, 1))
+        state = self.state_encoder(batch[STATE].flatten(0, 1))
+        return torch.cat((points, state), dim=-1).reshape(batch[STATE].shape[0], -1)
 
     def _single_frame(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         """LeRobot live inputs omit the singleton time axis present in training windows."""
         if batch[STATE].ndim == 2:
+            if self.config.n_obs_steps != 1:
+                raise ValueError("Dual-frame FlowDP3 requires two consecutive observations [t-1, t]")
             return {key: batch[key].unsqueeze(1) for key in self.config.input_features}
         return batch
 

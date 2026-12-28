@@ -23,10 +23,10 @@ class Conv1dBlock(nn.Module):
 
 
 class ResidualBlock(nn.Module):
-    def __init__(self, inp: int, out: int):
+    def __init__(self, inp: int, out: int, cond_dim: int):
         super().__init__()
         self.blocks = nn.ModuleList([Conv1dBlock(inp, out), Conv1dBlock(out, out)])
-        self.cond_encoder = nn.Sequential(nn.Mish(), nn.Linear(128 + 128, out * 2))
+        self.cond_encoder = nn.Sequential(nn.Mish(), nn.Linear(cond_dim, out * 2))
         self.residual_conv = nn.Conv1d(inp, out, 1) if inp != out else nn.Identity()
 
     def forward(self, x: Tensor, cond: Tensor) -> Tensor:
@@ -44,10 +44,11 @@ class Resample(nn.Module):
 
 
 class ConditionalUnet1D(nn.Module):
-    """16-step action velocity field conditioned on time and one S4 + point embedding."""
+    """16-step velocity field conditioned on time and ordered observation embeddings."""
 
-    def __init__(self, action_dim: int, down_dims: tuple[int, ...]):
+    def __init__(self, action_dim: int, down_dims: tuple[int, ...], observation_dim: int = 128):
         super().__init__()
+        cond_dim = 128 + observation_dim
         self.diffusion_step_encoder = nn.Sequential(
             SinusoidalPosEmb(), nn.Linear(128, 512), nn.Mish(), nn.Linear(512, 128)
         )
@@ -55,16 +56,20 @@ class ConditionalUnet1D(nn.Module):
         self.down_modules = nn.ModuleList(
             nn.ModuleList(
                 [
-                    ResidualBlock(i, o),
-                    ResidualBlock(o, o),
+                    ResidualBlock(i, o, cond_dim),
+                    ResidualBlock(o, o, cond_dim),
                     Resample(o, up=False) if level < len(pairs) - 1 else nn.Identity(),
                 ]
             )
             for level, (i, o) in enumerate(pairs)
         )
-        self.mid_modules = nn.ModuleList(ResidualBlock(down_dims[-1], down_dims[-1]) for _ in range(2))
+        self.mid_modules = nn.ModuleList(
+            ResidualBlock(down_dims[-1], down_dims[-1], cond_dim) for _ in range(2)
+        )
         self.up_modules = nn.ModuleList(
-            nn.ModuleList([ResidualBlock(2 * o, i), ResidualBlock(i, i), Resample(i, up=True)])
+            nn.ModuleList(
+                [ResidualBlock(2 * o, i, cond_dim), ResidualBlock(i, i, cond_dim), Resample(i, up=True)]
+            )
             for i, o in reversed(pairs[1:])
         )
         self.final_conv = nn.Sequential(

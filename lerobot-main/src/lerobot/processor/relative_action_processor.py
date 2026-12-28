@@ -119,6 +119,8 @@ class RelativeActionsProcessorStep(ProcessorStep):
     enabled: bool = False
     exclude_joints: list[str] = field(default_factory=list)
     action_names: list[str] | None = None
+    # Only opt in for chronological histories. Other policies keep index 0.
+    reference_index: int = 0
     _last_state: torch.Tensor | None = field(default=None, init=False, repr=False)
     _count_queued_actions: Callable[[], int] | None = field(default=None, init=False, repr=False)
 
@@ -144,6 +146,12 @@ class RelativeActionsProcessorStep(ProcessorStep):
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         observation = transition.get(TransitionKey.OBSERVATION, {})
         state = observation.get(OBS_STATE) if observation else None
+        if state is not None and self.reference_index:
+            if state.ndim != 3 or state.shape[1] <= self.reference_index:
+                raise ValueError("missing current observation for relative actions")
+            # Cache the same raw anchor for label conversion, postprocessing and RTC.
+            # Leave the full observation window intact for the encoder.
+            state = state[:, self.reference_index]
 
         # Cache state for the paired AbsoluteActionsProcessorStep -- but hold it for as long
         # as the policy is still serving the chunk that was generated against it. A fresh
@@ -184,6 +192,7 @@ class RelativeActionsProcessorStep(ProcessorStep):
             "enabled": self.enabled,
             "exclude_joints": self.exclude_joints,
             "action_names": self.action_names,
+            **({"reference_index": self.reference_index} if self.reference_index else {}),
         }
 
     def transform_features(

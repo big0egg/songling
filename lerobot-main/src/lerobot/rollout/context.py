@@ -43,6 +43,7 @@ from lerobot.envs import make_env_pre_post_processors, validate_checkpoint
 from lerobot.inference import (
     FeatureSpec,
     InferenceEngine,
+    PiperRTCInferenceEngine,
     RemoteInferenceConfig,
     RTCInferenceConfig,
     create_inference_engine,
@@ -557,7 +558,10 @@ def build_rollout_context(
         policy = _load_pretrained_policy(policy_config)
 
     if is_rtc:
-        validate_local_chunk_policy(policy)
+        if piper:
+            PiperRTCInferenceEngine.validate_policy(policy)
+        else:
+            validate_local_chunk_policy(policy)
 
     if is_rtc and cfg.inference.rtc.enabled:
         if not supports_rtc_inference(policy):

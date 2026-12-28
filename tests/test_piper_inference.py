@@ -6,7 +6,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from lerobot.common.piper import ACTION_JOINT, ACTION_NAMES, DISTANCE, STATE
+from lerobot.common.piper import (
+    ACTION_JOINT,
+    ACTION_NAMES,
+    DISTANCE,
+    STATE,
+    PiperObservationWindow,
+)
 from lerobot.inference import SyncInferenceEngine
 from lerobot.policies import FlowDP3Config, get_policy_class, make_pre_post_processors
 from lerobot.processor import bind_relative_anchor
@@ -35,10 +41,12 @@ def test_observation_is_one_current_frame():
         Observation({"planned_ns": 0}).inputs()
 
 
+@pytest.mark.parametrize("steps", [1, 2])
 @pytest.mark.parametrize("joint_mode", ["absolute", "relative"])
-def test_sync_engine_uses_one_draw_per_eight_steps(joint_mode):
+def test_sync_engine_uses_one_draw_per_eight_steps(joint_mode, steps):
     cfg = FlowDP3Config(
         joint_mode=joint_mode,
+        n_obs_steps=steps,
         num_points=512,
         down_dims=(16, 32, 64),
         num_inference_steps=1,
@@ -61,7 +69,14 @@ def test_sync_engine_uses_one_draw_per_eight_steps(joint_mode):
         "piper_observer",
     )
     engine.reset()
-    obs = sample(1, 1).inputs()
+    history = PiperObservationWindow(steps, 100_000_000)
+
+    def slot(i):
+        return history.push(sample(i, i).inputs(), i * 100_000_000, i * 100_000_000)
+
+    if steps == 2:
+        assert slot(0) is None
+    obs = slot(1)
     with torch.inference_mode():
         torch.manual_seed(23)
         first = engine.get_action(obs)
@@ -80,13 +95,13 @@ def test_sync_engine_uses_one_draw_per_eight_steps(joint_mode):
         decode_prediction(first + 1, actual, workspace)
     with torch.inference_mode():
         for i in range(1, 8):
-            obs = sample(i + 1, i + 1).inputs()
+            obs = slot(i + 1)
             step = engine.get_action(obs)
             assert policy.action_index == i and policy.count_queued_actions() == 7 - i
             torch.testing.assert_close(step, actual[0, i])
             decode_prediction(step, actual, workspace, i)
         old_chunk = policy.last_action_chunk
-        engine.get_action(sample(9, 9).inputs())
+        engine.get_action(slot(9))
         assert policy.action_index == 0 and policy.count_queued_actions() == 7
         assert policy.last_action_chunk is not old_chunk
     engine.reset()

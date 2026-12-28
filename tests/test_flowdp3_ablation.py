@@ -43,6 +43,29 @@ def make_export(root, frames):
     return root
 
 
+def test_dual_frame_alignment(exported):
+    cfg = FlowDP3Config(n_obs_steps=2, joint_mode="relative", num_points=512)
+    view = PiperTrainingView.from_task_id(0, cfg, datasets_root=exported)
+    train, val = view.split_windows({"episode_000002"})
+    assert len(train) == len(val) == 1
+    for windows in (train, val):
+        anchor = windows.starts[0]
+        row = windows[0]
+        for k in (STATE, DISTANCE):
+            torch.testing.assert_close(row[k], windows.data[k][anchor - 1 : anchor + 1])
+            torch.testing.assert_close(row[k], view[anchor][k])
+        torch.testing.assert_close(
+            row["action"], windows.data["action"][anchor : anchor + 16]
+        )
+        torch.testing.assert_close(row["action"], view[anchor]["action"])
+    stats = train.fit_stats()
+    torch.testing.assert_close(stats[STATE]["mean"], train[0][STATE].mean(0))
+    torch.testing.assert_close(
+        stats["action"]["mean"][:6],
+        (train[0]["action"][:, :6] - train[0][STATE][-1, :6]).mean(0),
+    )
+
+
 def test_window_alignment_and_cache_audit(exported):
     windows = {}
     for group in "ABCD":
@@ -116,6 +139,60 @@ def test_joint_jerk_is_window_local_in_physical_units(tmp_path, monkeypatch):
     logger.run.log.assert_called_once_with(
         metrics | {"val/joint_jerk": wandb.Image.return_value}, step=5000
     )
+
+
+@pytest.mark.parametrize(
+    "action,mode", [("action_joint", "relative"), ("action_ee", "absolute")]
+)
+def test_dual_frame_train_eval_export(
+    exported, tmp_path, monkeypatch, single_thread, action, mode
+):
+    import yaml
+    from lerobot.rollout.piper_checkpoint import prepare_last_ema
+
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import eval_flowdp3
+    import train_flowdp3
+
+    params = yaml.safe_load(Path("configs/train/pick_place.yaml").read_text())
+    assert params["n_obs_steps"] == 2 and params["d_sa_centers"] == [256, 128]
+    params.update(num_points=512, down_dims=[8, 16, 32], num_inference_steps=1)
+    config = tmp_path / "pair.yaml"
+    config.write_text(yaml.safe_dump(params))
+    root = tmp_path / "run"
+    args = [
+        "train",
+        "--config",
+        str(config),
+        "--datasets-root",
+        str(exported),
+        "--output",
+        str(root),
+        "--device",
+        "cpu",
+        "--batch-size",
+        "1",
+        "--wandb-mode",
+        "disabled",
+        "--steps",
+        "2",
+        "--action-key",
+        action,
+        "--joint-mode",
+        mode,
+    ]
+    for extra in (["--stop-after", "1"], ["--resume"]):
+        monkeypatch.setattr(sys, "argv", args + extra)
+        train_flowdp3.train(train_flowdp3.arguments())
+    latest = root / "latest.pt"
+    monkeypatch.setattr(sys, "argv", ["eval", str(latest)])
+    eval_flowdp3.main()
+    for folder in (root / "best_ema", prepare_last_ema(latest)):
+        cfg = FlowDP3Config.from_pretrained(folder)
+        assert cfg.n_obs_steps == 2 and cfg.d_sa_centers == (256, 128)
+        plan = json.loads((folder / "sampling.json").read_text())
+        assert plan["observation_offsets"] == [-1, 0]
+        assert plan["action_offsets"] == list(range(16))
 
 
 def test_validation_between_checkpoints(exported, tmp_path, monkeypatch, single_thread):

@@ -61,7 +61,11 @@ class PiperTrainingView(Dataset):
             raise FileNotFoundError(f"expected a local LeRobot dataset in {root}")
         meta = LeRobotDatasetMetadata(repo_id, root=root)
         self.sampling = ActionSampling.resolve(
-            meta.fps, config.horizon, target_action_fps=target_action_fps, sampling_stride=sampling_stride
+            meta.fps,
+            config.horizon,
+            target_action_fps=target_action_fps,
+            sampling_stride=sampling_stride,
+            n_obs_steps=config.n_obs_steps,
         )
         self.action_key = config.action_key
         self.joint_mode = config.joint_mode
@@ -79,7 +83,7 @@ class PiperTrainingView(Dataset):
         for key, names in {STATE: STATE_NAMES, self.action_key: ACTION_NAMES[self.action_key]}.items():
             if meta.features[key]["names"] != list(names):
                 raise ValueError(f"unexpected column order for {key} in {root}")
-        obs_times = [idx / meta.fps for idx in config.observation_delta_indices]
+        obs_times = [idx / meta.fps for idx in self.sampling.observation_offsets]
         action_times = [idx / meta.fps for idx in self.sampling.offsets]
         self.dataset = LeRobotDataset(
             repo_id,
@@ -164,7 +168,9 @@ class PiperTrainingView(Dataset):
             split = int(names[recording] in val_recordings)
             longest[split] = max(longest[split], n)
             skipped[split] += int(n < required)
-            starts[split].extend(range(offset, offset + n - required + 1))
+            # Starts always index the current observation and action zero. Never cross a segment.
+            first = offset - self.sampling.observation_offsets[0]
+            starts[split].extend(range(first, first + n - required + 1))
             offset += n
         if offset != len(self):
             raise ValueError("segment lengths differ from exported dataset length")
@@ -174,10 +180,18 @@ class PiperTrainingView(Dataset):
                 f"sampling_stride={self.sampling.sampling_stride}. Longest segments: "
                 f"train={longest[0]}, validation={longest[1]}"
             )
-        return (
-            PiperWindows(data, starts[0], self.sampling.offsets, skipped[0], joint_mode=self.joint_mode),
-            PiperWindows(data, starts[1], self.sampling.offsets, skipped[1], joint_mode=self.joint_mode),
-        )
+
+        def windows(split: int) -> "PiperWindows":
+            return PiperWindows(
+                data,
+                starts[split],
+                self.sampling.offsets,
+                skipped[split],
+                joint_mode=self.joint_mode,
+                observation_offsets=self.sampling.observation_offsets,
+            )
+
+        return windows(0), windows(1)
 
     def _check_geometry(self, data: dict[str, Tensor]) -> None:
         """Audit cached vectors before state normalization, without retaining a second cloud."""
@@ -204,7 +218,7 @@ class PiperTrainingView(Dataset):
 
 
 class PiperWindows(Dataset):
-    """Every valid single-frame anchor supervises a complete, unpadded action sequence."""
+    """An unpadded history ending at each current-frame action anchor."""
 
     def __init__(
         self,
@@ -214,17 +228,21 @@ class PiperWindows(Dataset):
         skipped_segments: int = 0,
         *,
         joint_mode: str = "absolute",
+        observation_offsets: range = range(1),
     ):
         self.data = data
         self.starts = starts
         self.action_offsets = action_offsets
+        self.observation_offsets = observation_offsets
+        if observation_offsets[-1] != 0 or (starts and min(starts) + observation_offsets[0] < 0):
+            raise ValueError("observation history must end at the current slot and stay in bounds")
         self.skipped_segments = skipped_segments
         self.joint_mode = joint_mode
 
     def fit_stats(self) -> dict[str, dict[str, Tensor]]:
         stats = {}
         starts = torch.tensor(self.starts)
-        for key, offsets in ((STATE, range(1)), ("action", self.action_offsets)):
+        for key, offsets in ((STATE, self.observation_offsets), ("action", self.action_offsets)):
             rows = starts[:, None] + torch.tensor(offsets)
             values = self.data[key][rows.unique()]
             stats[key] = {"mean": values.mean(0), "std": values.std(0, correction=0).clamp_min(1e-6)}
@@ -244,7 +262,7 @@ class PiperWindows(Dataset):
         start = self.starts[index]
         offsets = self.action_offsets
         actions = slice(start, start + offsets[-1] + 1, offsets.step)
+        history = slice(start + self.observation_offsets[0], start + 1, self.observation_offsets.step)
         return {
-            key: values[actions] if key == "action" else values[start : start + 1]
-            for key, values in self.data.items()
+            key: values[actions] if key == "action" else values[history] for key, values in self.data.items()
         } | {"action_is_pad": torch.zeros(len(offsets), dtype=torch.bool)}

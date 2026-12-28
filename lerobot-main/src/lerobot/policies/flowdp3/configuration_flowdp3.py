@@ -33,7 +33,9 @@ class FlowDP3Config(PreTrainedConfig):
     joint_mode: str = "absolute"
     ablation: str = "D"
     num_points: int | None = None
+    # Retain the legacy defaults for checkpoints. New runs use configs/train/pick_place.yaml.
     n_obs_steps: int = 1
+    d_sa_centers: tuple[int, int] = (128, 32)
     rtc_config: RTCConfig | None = None
     horizon: int = 16
     n_action_steps: int = 8
@@ -77,11 +79,10 @@ class FlowDP3Config(PreTrainedConfig):
             raise ValueError("joint_mode must be absolute or relative")
         if self.joint_mode == "relative" and self.action_key != ACTION_JOINT:
             raise ValueError("relative joint_mode requires action_joint")
-        if (self.n_obs_steps, self.horizon, self.n_action_steps) != (1, 16, 8):
-            raise ValueError(
-                "FlowDP3 requires n_obs_steps=1, horizon=16 and n_action_steps=8. "
-                "Retrain two-frame checkpoints with the single-frame configuration."
-            )
+        if type(self.n_obs_steps) is not int or self.n_obs_steps not in (1, 2):
+            raise ValueError("FlowDP3 requires n_obs_steps=1 or 2")
+        if (self.horizon, self.n_action_steps) != (16, 8):
+            raise ValueError("FlowDP3 requires horizon=16 and n_action_steps=8")
         if not all(isfinite(r) and r > 0 for r in (self.radius1, self.radius2)):
             raise ValueError("point grouping radii must be positive and finite")
         if self.num_points is None:
@@ -89,6 +90,13 @@ class FlowDP3Config(PreTrainedConfig):
             cloud = (self.input_features or {}).get(self.cloud_key)
             self.num_points = cloud.shape[0] if cloud and cloud.shape else POINTS
         check_point_count(self.num_points)
+        self.d_sa_centers = tuple(self.d_sa_centers)
+        if (
+            len(self.d_sa_centers) != 2
+            or any(type(n) is not int for n in self.d_sa_centers)
+            or not 0 < self.d_sa_centers[1] <= self.d_sa_centers[0] <= self.num_points
+        ):
+            raise ValueError("d_sa_centers requires 0 < SA2 <= SA1 <= num_points")
         inputs, outputs = self.expected_features()
         self.input_features = self.input_features or inputs
         self.output_features = self.output_features or outputs
@@ -145,7 +153,7 @@ class FlowDP3Config(PreTrainedConfig):
 
     @property
     def observation_delta_indices(self) -> list[int]:
-        return [0]
+        return list(range(1 - self.n_obs_steps, 1))
 
     @property
     def action_delta_indices(self) -> list[int]:
